@@ -103,7 +103,7 @@ done
 oc wait csv -n redhat-ods-operator -l operators.coreos.com/rhods-operator.redhat-ods-operator="" --for=jsonpath='{.status.phase}'=Succeeded --timeout=900s
 ----
 
-An OpenShift AI installation is shaped by its `DataScienceCluster` resource: each component can be turned on or off individually. Create the `default-dsc` with only the components this appendix needs — the dashboard (which hosts the MCP catalog), the model registry (the MCP catalog stores its server metadata in the model registry database), the MCP Lifecycle operator, and TrustyAI (used by the guardrails module). Every other component is explicitly removed to keep the footprint minimal:
+An OpenShift AI installation is shaped by its `DataScienceCluster` resource: each component can be turned on or off individually. Create the `default-dsc` with only the components this appendix needs — the dashboard (which hosts the MCP catalog), the model registry (a dependency of the MCP catalog), the MCP Lifecycle operator, and TrustyAI (used by the guardrails module). Every other component is explicitly removed to keep the footprint minimal:
 
 [source,bash,role="execute"]
 ----
@@ -163,10 +163,6 @@ The MCP Lifecycle operator runs as a deployment inside the OpenShift AI applicat
 
 [source,bash,role="execute"]
 ----
-until oc get deployment -l app.kubernetes.io/name=mcp-lifecycle-operator -n redhat-ods-applications -o name 2>/dev/null | grep -q .; do
-  echo "Waiting for the MCP Lifecycle operator deployment to be created..."
-  sleep 10
-done
 oc wait --for=condition=Available deployment -l app.kubernetes.io/name=mcp-lifecycle-operator -n redhat-ods-applications --timeout=600s
 ----
 
@@ -284,6 +280,8 @@ The catalog records the deployment in the model registry, so the MCP servers das
 
 Connectivity Link is Red Hat's application connectivity product, built on Kuadrant. It provides the Gateway API implementation that the MCP Gateway routes traffic through, and it ships the Kuadrant policy engines — the `AuthPolicy` and `RateLimitPolicy` resources to enforce authentication, authorization, and rate limits.
 
+NOTE: The Connectivity Link documentation describes the install in the opposite order: install the *MCP Gateway Operator* first (name `mcp-gateway`, `preview` channel), and it pulls Connectivity Link in as a dependency. In Connectivity Link 1.5 the MCP Gateway controller ships as part of the `rhcl-operator` install, so this lab installs Connectivity Link directly — either way you end up with the `mcp-gateway-controller` deployment in the `kuadrant-system` namespace.
+
 Start by creating the GatewayClass, which tells the cluster which controller implements Gateway API resources:
 
 [source,bash,role="execute"]
@@ -341,7 +339,7 @@ done
 oc wait csv -n kuadrant-system -l operators.coreos.com/rhcl-operator.kuadrant-system="" --for=jsonpath='{.status.phase}'=Succeeded --timeout=600s
 ----
 
-The operator manages instances of the `Kuadrant` custom resource. Creating one is what actually installs the data plane and the policy engines:
+The operator manages instances of the `Kuadrant` custom resource. Creating one is what actually instantiates the policy engines — Authorino for authentication and authorization, Limitador for rate limiting — that the gateway policies of the next modules rely on:
 
 [source,bash,role="execute"]
 ----
@@ -362,17 +360,15 @@ Wait for the Kuadrant instance to become ready:
 oc wait kuadrant/kuadrant --for="condition=Ready=true" -n kuadrant-system --timeout=600s
 ----
 
+The gateway policies of the next modules only take effect once this instance exists — a policy applied without it is accepted but never enforced, so if a policy in the next module refuses to become *Enforced*, come back and check this step.
+
 [#deploy-mcp-gateway]
 == 4. Deploy the MCP Gateway
 
-With Connectivity Link in place, the MCP Gateway is ready to be deployed. In Connectivity Link 1.5, the `Kuadrant` custom resource you just created deploys the MCP Gateway controller automatically: the `mcp-gateway-controller` pod runs in the `kuadrant-system` namespace. Confirm that the controller is running:
+With Connectivity Link in place, the MCP Gateway is ready to be deployed. Connectivity Link 1.5 ships the MCP Gateway controller as part of the operator install: the `mcp-gateway-controller` pod runs in the `kuadrant-system` namespace. Confirm that the controller is running:
 
 [source,bash,role="execute"]
 ----
-until oc get deployment/mcp-gateway-controller -n kuadrant-system >/dev/null 2>&1; do
-  echo "Waiting for the MCP Gateway controller to be created..."
-  sleep 10
-done
 oc wait --for=condition=Available deployment/mcp-gateway-controller -n kuadrant-system --timeout=300s
 ----
 
@@ -453,9 +449,11 @@ The OpenShift web console reloads automatically. Log in again:
 * *Username:* `{openshift_cluster_admin_username}`
 * *Password:* `{openshift_cluster_admin_password}`
 
-A *Connectivity Link* section appears in the navigation menu. Its *MCP management* pages list the gateway extensions, the registered MCP servers with their online status, and the attached policies. The *MCP Inspector* lets you validate and run individual tools directly — useful for testing a tool without going through the assistant.
+TIP: The documented way to enable the plugin is through the console UI: *Administration* -> *Cluster Settings* -> *Configuration* -> *Console* -> *Console plugins*. The `oc patch` above flips the same switch from the CLI.
 
-Take a moment to explore the *Connectivity Link* -> *MCP management* pages before moving on. Right now the lists are mostly empty; as you register servers in the next section and attach policies in the next modules, come back here to watch the gateway fill up.
+Three new sections appear in the web console navigation menu. Go to *MCP management* -> *Overview* to see the list of gateway extensions, the registered MCP servers with their online status, and the attached policies. The *MCP Inspector* page lets you validate and run individual tools directly — useful for testing a tool without going through the assistant.
+
+Take a moment to explore the *MCP management* -> *Overview* page before moving on. Right now the lists are mostly empty; as you register servers in the next section and attach policies in the next modules, come back here to watch the gateway fill up.
 
 [#register-mcp-server]
 == 5. Register the MCP server
@@ -523,15 +521,170 @@ oc wait --for=condition=Ready mcpsr/openshift-mcp-server -n mcp-servers --timeou
 oc get mcpsr -n mcp-servers
 ----
 
-The registration shows as *Ready*. In the web console, the *Connectivity Link* -> *MCP management* pages now list `openshift-mcp-server` with its online status and its catalog of `openshift_`-prefixed tools — the same tools the built-in server exposed in the cluster interaction module, now served through the gateway.
+The registration shows as *Ready*. In the web console, the *MCP management* -> *Overview* pages now list `openshift-mcp-server` as online, serving the same tools as the built-in server from the cluster interaction module — now federated through the gateway.
+
+[#register-remote-mcp-server]
+== 6. Register a remote MCP server
+
+Everything registered so far runs inside the cluster, but the gateway can also federate MCP servers that live outside it — a SaaS service, or a server in another datacenter. There is one constraint: an `MCPServerRegistration` points at an `HTTPRoute`, and the broker always speaks plain HTTP to its backends, so it cannot call a remote HTTPS server directly. The standard pattern is a small in-cluster proxy that originates TLS on the remote server's behalf: the broker speaks plain HTTP to the proxy, and the proxy speaks HTTPS to the outside world.
+
+The proxy has a second job: stripping the `Authorization` header. The broker forwards the caller's OpenShift token on every tool call — exactly what you want for in-cluster servers, and exactly what must never reach a third party. If the remote server needs a credential of its own, it goes in a Secret referenced by the registration's `credentialRef` field, never in the forwarded user token.
+
+This example federates the public GitMCP server, which answers questions about GitHub repositories. The `path` points at GitMCP's repository-scoped endpoint, serving the documentation of the `openshift/lightspeed-operator` repository (this lab's cluster needs internet egress to reach it):
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gitmcp-mcp-proxy-conf
+  namespace: mcp-servers
+data:
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 1024; }
+    http {
+      access_log /dev/stdout;
+      client_body_temp_path /tmp/client_body;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      server {
+        listen 8080;
+        location / {
+          proxy_pass       https://gitmcp.io;
+          proxy_set_header Host gitmcp.io;
+          proxy_ssl_name   gitmcp.io;
+          proxy_ssl_server_name on;
+          proxy_ssl_protocols TLSv1.2 TLSv1.3;
+          # Never forward the caller's OpenShift token to a third party
+          proxy_set_header Authorization "";
+          # MCP uses Server-Sent Events: buffering must be off
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_buffering off;
+          proxy_request_buffering off;
+          proxy_read_timeout 300s;
+          chunked_transfer_encoding on;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gitmcp-mcp-proxy
+  namespace: mcp-servers
+  labels:
+    app: gitmcp-mcp-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gitmcp-mcp-proxy
+  template:
+    metadata:
+      labels:
+        app: gitmcp-mcp-proxy
+    spec:
+      containers:
+        - name: nginx
+          image: registry.access.redhat.com/ubi9/nginx-124:latest
+          command: ["nginx", "-g", "daemon off;", "-c", "/etc/nginx-mcp/nginx.conf"]
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/nginx-mcp
+      volumes:
+        - name: conf
+          configMap:
+            name: gitmcp-mcp-proxy-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitmcp-mcp-proxy
+  namespace: mcp-servers
+  labels:
+    app: gitmcp-mcp-proxy
+spec:
+  selector:
+    app: gitmcp-mcp-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: gitmcp-mcp-server
+  namespace: mcp-servers
+  labels:
+    mcp-server: 'true'
+spec:
+  hostnames:
+    - gitmcp-mcp-server.mcp.internal
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      name: mcp-gateway
+      namespace: mcp-system
+      sectionName: mcps
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: gitmcp-mcp-proxy
+          port: 8080
+---
+apiVersion: mcp.kuadrant.io/v1
+kind: MCPServerRegistration
+metadata:
+  name: gitmcp-mcp-server
+  namespace: mcp-servers
+spec:
+  prefix: gitmcp_
+  path: /openshift/lightspeed-operator/mcp
+  category:
+    - documentation
+  hint: >-
+    Answer questions about GitHub repositories using GitMCP documentation.
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: gitmcp-mcp-server
+    namespace: mcp-servers
+EOF
+----
+
+From the gateway's point of view the remote server is an ordinary in-cluster backend: the proxy's Service, attached to the same wildcard `mcps` listener as the local server. Wait for the registration to report the remote tools:
+
+[source,bash,role="execute"]
+----
+oc wait --for=condition=Ready mcpsr/gitmcp-mcp-server -n mcp-servers --timeout=300s
+----
+
+The assistant can now mix tools from both servers in a single answer — for example, asking about the OpenShift Lightspeed operator's own repository. You will try that in the next section, once OpenShift Lightspeed is pointed at the gateway.
+
+NOTE: As the federated catalog grows, the `category` and `hint` fields on each registration become valuable: the gateway exposes `discover_tools` and `select_tools` meta-tools that let the model search the catalog by category and hint instead of scanning every tool description, which keeps tool selection sharp even with many registered servers.
 
 [#configure-ols]
-== 6. Point OpenShift Lightspeed at the gateway
+== 7. Point OpenShift Lightspeed at the gateway
 
 The last step is to rewire OpenShift Lightspeed: instead of the built-in MCP server, the assistant should use the gateway's broker as its MCP server. Two details in this configuration do a lot of work:
 
 * The `Authorization` header is set with `valueFrom: kubernetes`, so OpenShift Lightspeed forwards the logged-in user's bearer token on every tool call.
 * `introspectionEnabled` is set to `false`, which shuts down the operator-managed OpenShift MCP server. Its tools would otherwise appear twice: once directly, once federated through the gateway with the `openshift_` prefix.
+
+NOTE: The patch below replaces the whole `mcpServers` list, so the Insights MCP server you registered in the custom MCP servers module is intentionally dropped here — a smaller tool catalog keeps the assistant focused. If you want to keep it, add its entry to the list alongside the gateway.
 
 Apply the change:
 
@@ -552,19 +705,68 @@ Once the app server is running, the intelligent assistant discovers the tools of
 
 [source,role="copypaste"]
 ----
-Show me the pods running in the lightspeed-demo namespace.
+Show me the pods running in the lightspeed-demo namespace
 ----
 
-The assistant calls the `openshift_pods_list` tool — notice the `openshift_` prefix. Every tool call behind that answer traveled through the gateway's broker, which forwarded it to the registered MCP server.
+The assistant calls the `openshift_pods_list_in_namespace` tool — notice the `openshift_` prefix. Every tool call behind that answer traveled through the gateway's broker, which forwarded it to the registered MCP server.
+
+The remote server registered in the previous section is behind the same front door. *Clear chat* and ask something that needs it:
+
+[source,role="copypaste"]
+----
+According to GitMCP, what is the openshift/lightspeed-operator repository about?
+----
+
+This time the assistant picks one of the `gitmcp_` tools, and the call travels the same broker, through the TLS-origination proxy, out to the remote server. One connection, one catalog, two servers an ocean apart. The remote tools do not declare themselves read-only, so the assistant asks you to approve the call before it runs — the same human-in-the-loop gate you know from the write tools, now guarding a call that leaves your cluster.
 
 The same pattern scales to any MCP server you register later: deploy it, route it, register it, and its tools appear in the assistant's catalog with their own prefix — no OpenShift Lightspeed reconfiguration required beyond the single gateway entry.
 
-[#whats-next]
-== 7. What's next?
+=== Limit the tools sent to the model
 
-The gateway now federates the MCP server's tools behind a single endpoint, and the assistant uses it. But take a closer look at what is actually enforced: the gateway accepts *any* request that reaches it. Nothing yet checks who is calling, which tools they may use, how fast they can call them, or what content flows through.
+As more servers are federated, the combined tool catalog grows — and every tool description is part of every request to the model, burning context and dulling tool selection. OpenShift Lightspeed can filter the tools it binds to the model per question, using the `ToolFiltering` feature gate and the `toolFilteringConfig` section of the `OLSConfig`.
 
-That is the job of the next two modules:
+Building the tool index is CPU-hungry: on the first question after a restart, OpenShift Lightspeed embeds every federated tool's name and description with a local model, and the app server needs headroom to finish inside its liveness window — at the default half a core, the pod is restarted mid-build and the question never completes. Give the app server more CPU first:
 
-* xref:module-13.adoc[Gateway Authentication and Authorization] federates the cluster login to Keycloak to get distinct user personas, then requires a valid OpenShift token on every tool call, authorizes individual tools with Kubernetes RBAC, applies per-user rate limits, and wires up distributed tracing so you can watch every tool call end to end.
-* xref:module-14.adoc[Gateway Guardrails] adds content inspection of tool calls and responses with NeMo Guardrails, and finishes with an end-to-end test that puts every layer — federation, authentication, authorization, rate limiting, tracing, and guardrails — through its paces.
+[source,bash,role="execute"]
+----
+oc patch olsconfig cluster --type merge -p '{"spec":{"ols":{"deployment":{"api":{"resources":{"requests":{"cpu":"8","memory":"4Gi"},"limits":{"cpu":"8","memory":"4Gi"}}}}}}}'
+oc rollout status deployment/lightspeed-app-server -n openshift-lightspeed --timeout=300s
+----
+
+Then enable the filtering:
+
+[source,bash,role="execute"]
+----
+oc patch olsconfig cluster --type merge -p '{"spec":{"featureGates":["MCPServer","ToolFiltering"],"ols":{"toolFilteringConfig":{"topK":5}}}}'
+oc rollout status deployment/lightspeed-app-server -n openshift-lightspeed --timeout=300s
+oc wait olsconfig cluster --for=jsonpath='{.status.overallStatus}'=Ready --timeout=600s
+----
+
+With tool filtering enabled, OpenShift Lightspeed indexes every tool's name and description in an embedded hybrid retrieval index — the same local embedding model the BYOK feature uses, so no extra model provider is needed — and, on each question, binds only the tools most relevant to that question. The settings:
+
+* `topK` — how many tools to retrieve per question (1 to 50; this lab uses a deliberately small 5 to make the effect visible).
+* `alpha` — the weight between dense (semantic) and sparse (keyword) retrieval; the default of 0.8 leans semantic.
+* `threshold` — the minimum similarity for a tool to make the cut.
+
+See it in action. *Clear chat* and ask the assistant to enumerate what it has available:
+
+[source,role="copypaste"]
+----
+Which tools do you have available for working with the cluster?
+----
+
+TIP: The first question takes about a minute — that is the tool index being built. Every question after that is answered at normal speed; the one-time cost is only paid again after an app-server restart.
+
+The answer is a short, cluster-focused list — not the full federated catalog. Ask a different question and a different subset surfaces: the filtering is per question, not a fixed curation.
+
+NOTE: The `ToolFiltering` gate and `toolFilteringConfig` are not yet covered in the official OpenShift Lightspeed documentation. The gateway offers a complementary, static alternative: `MCPVirtualServer` resources define curated tool collections on the gateway side, selected per client through the `X-Mcp-Virtualserver` header — useful when different consumers of the same gateway should see different fixed tool sets.
+
+== 8. What's next?
+
+The gateway now federates in-cluster and remote MCP servers behind a single endpoint, the assistant uses it, and the tool catalog it sees is curated per question. But take a closer look at what is actually enforced: the gateway accepts *any* request that reaches it. Nothing yet checks who is calling, which tools they may use, how fast they can call them, or what content flows through.
+
+That is the job of the next three modules:
+
+* xref:module-13.adoc[Gateway Authentication and Authorization] creates two OpenShift users and a group as test personas, then requires a valid OpenShift token on every tool call, authorizes individual tools with Kubernetes RBAC, and applies per-user rate limits.
+* xref:module-14.adoc[Gateway Guardrails] adds content inspection of tool calls and responses with NeMo Guardrails, blocking PII leakage and prompt injection attempts.
+* xref:module-15.adoc[Audit Logs and Traceability] collects distributed traces of every tool call in Jaeger — from the assistant, through the gateway, to the MCP server — and shows where the audit logs of agentic runs are stored in OpenShift Lightspeed's PostgreSQL database.
