@@ -615,7 +615,7 @@ spec:
       targetPort: 8080
       protocol: TCP
 EOF
----
+----
 
 Now, federate the GitMCP server through the gateway.
 
