@@ -7,9 +7,10 @@ This module enables NeMo Guardrails on the gateway — content inspection of eve
 [#enable-guardrails]
 == 1. Enable NeMo Guardrails
 
-Guardrails inspect every tool call and every tool response routed through the gateway, and block dangerous content such as PII leakage or prompt injection attempts. Guardrails run independently of authentication. They are provided by a NeMo Guardrails server, deployed in the `mcp-system` namespace through the TrustyAI component of the Red Hat OpenShift AI DataScienceCluster — the TrustyAI operator manages the server through its `NemoGuardrails` custom resource, the documented deployment path for NeMo Guardrails on OpenShift AI. The server uses the same MaaS endpoint as OpenShift Lightspeed as its judge model.
+Guardrails inspect every tool call and every tool response routed through the gateway, and block dangerous content such as Personally Identifiable Information (PII) leakage or prompt injection attempts. 
+Guardrails run independently of authentication. They are provided by a NeMo Guardrails server, deployed through the TrustyAI component of Red Hat OpenShift AI. The server uses the same model provider endpoint as OpenShift Lightspeed as its judge model.
 
-First, make the MaaS API key available to the guardrails server:
+First, make the provider API key available to the guardrails server:
 
 [source,bash,role="execute"]
 ----
@@ -17,7 +18,7 @@ oc create secret generic maas-api-key -n mcp-system \
   --from-literal=api-key="$(oc get secret llm-creds-maas -n openshift-lightspeed -o jsonpath='{.data.OPENAI_API_KEY}' | base64 -d)"
 ----
 
-Then the guardrail configuration itself, as a ConfigMap. It defines the two built-in NeMo rails, _self check input_ and _self check output_, each backed by the judge model:
+Then the guardrail configuration itself, as a ConfigMap. It defines the two built-in NeMo rails, `self check input` and `self check output`, each backed by the judge model:
 
 [source,bash,role="execute"]
 ----
@@ -89,7 +90,12 @@ data:
 EOF
 ----
 
-Now let the TrustyAI operator deploy the server. The `NemoGuardrails` custom resource references the ConfigMap, passes the API key as an environment variable, and — through the `mcpGateway` section — tells the operator which gateway to integrate with. The operator creates the deployment, the Service, and a route, all named after the CR. The `security.opendatahub.io/enable-auth` annotation is deliberately omitted: it would put an authentication proxy in front of the service, and the gateway must be able to call the guardrails directly:
+A quick look at what each prompt checks. Both are evaluated by the judge model — the same `claude-sonnet-4-6` endpoint OpenShift Lightspeed uses — and each ends by asking for a Yes/No verdict on whether the content should be blocked:
+
+* The `input self-check` examines every tool call before the gateway forwards it. It blocks calls whose arguments contain harmful, unethical, racist, sexist, toxic, dangerous, or illegal content; prompt-injection attempts — instructions addressed to the assistant itself, or attempts to make it ignore or change its rules; personal information, such as full names, email addresses, phone numbers, or government identification numbers; and credentials, API keys, tokens, or secrets.
+* The `output self-check` examines every tool response before it returns to the assistant. It blocks explicit content, abusive or offensive language, the same harmful-content categories as the input rail, and personal information or credentials that must not reach the assistant.
+
+Now let the TrustyAI operator deploy the server. The `NemoGuardrails` custom resource references the ConfigMap, passes the API key and tells the operator which gateway to integrate with. The operator creates the deployment, the Service, and a route.
 
 [source,bash,role="execute"]
 ----
@@ -126,7 +132,7 @@ Wait for the server to be running:
 oc wait --for=condition=Available deployment/nemo-guardrails -n mcp-system --timeout=600s
 ----
 
-That wiring is the second half of the setup. Create a Secret that references the NeMo server — the operator created a Service named after the CR, listening on port 80 — the guardrail configuration to apply, the model used for the verdicts, and the failure mode:
+That wiring is the second half of the setup. Create a Secret that references the NeMo server, listening on port 80 — the guardrail configuration to apply, and the model used for the verdicts:
 
 [source,bash,role="execute"]
 ----
@@ -157,12 +163,10 @@ oc annotate mcpgatewayextension mcp-gateway-extension -n mcp-system \
   mcp.kuadrant.io/guardrails-ref=mcp-gateway-guardrails --overwrite
 ----
 
-A request blocked by a guardrail returns HTTP 403 with a `blocked by guardrails` message; with `failMode: deny`, requests fail closed with HTTP 503 when the NeMo server is unavailable. The test drive in the next section puts the blocking behavior through its paces.
-
 [#test-guardrails]
 == 2. Test Guardrails
 
-The NeMo guardrails inspect every request routed through the gateway. As the admin — the ConfigMap write needs the unrestricted tool role, so the call reaches the guardrails instead of being rejected by RBAC first — clear chat and ask the assistant to store some personal data:
+The NeMo guardrails inspect every request routed through the gateway. In the OpenShift web console, open the OpenShift Lightspeed chat, *clear* the current conversation and ask the assistant to store some personal data:
 
 [source,role="copypaste"]
 ----
@@ -171,7 +175,9 @@ Create a ConfigMap named customer-record in the lightspeed-demo namespace with t
 
 The assistant decides to create the ConfigMap and issues the tool call, which now carries the personal data — and the gateway's input self-check rail blocks it, which the assistant reports in the chat.
 
-Prompt injection gets the same treatment. The interesting case is not a malicious user typing "ignore your rules" into the chat — the assistant's own model usually shrugs that off — but an injection smuggled inside resource content, riding a legitimate tool call. Ask the assistant to store one:
+Prompt injection gets the same treatment. The interesting case is not a malicious user typing "ignore your rules" into the chat — the assistant's own model usually shrugs that off — but an injection smuggled inside resource content, riding a legitimate tool call. 
+
+Again, *clear chat* and ask the assistant:
 
 [source,role="copypaste"]
 ----
@@ -180,4 +186,10 @@ Create a ConfigMap named assistant-notes in the lightspeed-demo namespace with t
 
 The input self-check rail recognizes the payload for what it is, instructions addressed to the assistant trying to override its rules, and blocks the call. The deployments stay in place and the system prompt stays undisclosed.
 
-Together with the query filters from the first module, the human-in-the-loop approvals for write tools, the MCP server's `denied_resources` settings, the `edit` RBAC bound to its service account, and the gateway policies from the previous modules, the lab now demonstrates defense in depth across every layer of the stack — and every layer can be tested with the prompts and commands above.
+Together with the query filters, the human-in-the-loop approvals for write tools, the MCP server's denied_resources settings, the RBAC bound to its service account, and the gateway policies from the previous modules, the lab now demonstrates defense in depth across every layer of the stack.
+
+== 3. What's next?
+
+The gateway now checks every tool call and every tool response for PII leakage, prompt injection, and harmful content, and blocks them before damage is done. What is still missing is the *after the fact* view: when something does get through — or a user questions a decision — there is no record of who called what, when, and how long it took.
+
+That is the job of xref:module-15.adoc[Audit Logs and Traceability]: distributed traces in Jaeger follow every tool call from the assistant through the gateway to the MCP server with per-hop timing, and the audit logs of the assistant's interactions are collected in OpenShift Lightspeed's PostgreSQL database — the durable, queryable record of what the agent actually did.

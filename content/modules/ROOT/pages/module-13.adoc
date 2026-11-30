@@ -51,6 +51,8 @@ until curl -s -o /dev/null http://localhost:18080/; do sleep 1; done
 echo "port-forward ready"
 ----
 
+IMPORTANT: The port-forward runs in the background of this terminal session. If you reload the instructions or the Bastion tab, it is gone and the _curl_ commands will fail. Come back to this step and run it again to open a new port-forward.
+
 Start by testing the gateway with no token:
 
 [source,bash,role="execute"]
