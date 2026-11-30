@@ -190,6 +190,6 @@ Together with the query filters, the human-in-the-loop approvals for write tools
 
 == 3. What's next?
 
-The gateway now checks every tool call and every tool response for PII leakage, prompt injection, and harmful content, and blocks them before damage is done. What is still missing is the *after the fact* view: when something does get through — or a user questions a decision — there is no record of who called what, when, and how long it took.
+The gateway now checks every tool call and every tool response for PII leakage, prompt injection, and harmful content, and blocks them before damage is done. What is still missing is the record of what happened: when something does get through — or a user questions a decision — there is no trace of who called what, when, and how long it took.
 
 That is the job of xref:module-15.adoc[Audit Logs and Traceability]: distributed traces in Jaeger follow every tool call from the assistant through the gateway to the MCP server with per-hop timing, and the audit logs of the assistant's interactions are collected in OpenShift Lightspeed's PostgreSQL database — the durable, queryable record of what the agent actually did.
