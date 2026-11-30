@@ -1,19 +1,17 @@
-= Appendix: Gateway Authentication and Authorization
+= Appendix: Authentication and Authorization
 
 include::partial$console-access.adoc[]
 
-The previous module left the gateway in a telling state: every tool call is federated through the broker, but the gateway still accepts *any* request that reaches it. Nothing checks who is calling, which tools they may call, or how fast they can call them. This module adds those controls, one layer at a time:
+The previous module left the gateway in a telling state: every tool call is federated through the broker, but the gateway still accepts any request that reaches it. Nothing checks who is calling, or which tools they may call. This module adds those controls, one layer at a time:
 
 * **Authentication**: every tool call must carry a bearer token the cluster accepts.
 * **Authorization**: which tools each user or group may call, decided by the cluster's own RBAC.
 * **Rate limiting**: per-identity quotas, so a busy agent cannot starve the MCP servers.
 
-All three are Kuadrant policies. The administration and the verification commands happen in the *Bastion* tab; the chat tests happen in the *Console* tab. Authentication needs no new identities — any valid cluster token will do, and a service account's is enough to test it — but authorization only gets interesting when different callers get different answers, so that section creates two test personas: `user1`, a member of the `team-a` group, and `user2`, who belongs to no group.
-
 [#gateway-authentication]
 == 1. Require authentication at the gateway
 
-By default, the gateway accepts any request that reaches it. To require authentication, attach an `AuthPolicy` to the `mcp` listener — the endpoint OpenShift Lightspeed talks to. The `kubernetesTokenReview` authenticator submits the request's bearer token to the Kubernetes API for review: tokens the cluster accepts pass, everything else is rejected with `401`. One detail matters — the explicit `audiences` list. Without it, Authorino expects the protected service's *hostname* among the token's audiences, but every token OpenShift issues claims `https://kubernetes.default.svc` instead, so the gateway would reject everyone, the assistant included:
+By default, the gateway accepts any request that reaches it. To require authentication, attach an `AuthPolicy` to the `mcp` listener — the endpoint OpenShift Lightspeed talks to. The `kubernetesTokenReview` authenticator submits the request's bearer token to the Kubernetes API for review: tokens the cluster accepts pass, everything else is rejected with `401`.
 
 [source,bash,role="execute"]
 ----
@@ -40,11 +38,11 @@ EOF
 
 Navigate in the OpenShift web console to *MCP management* -> *Overview* and verify the AuthPolicy is listed under _Policies attached to MCP gateways or servers_.
 
-The `Enforced` condition confirms the policy is wired into the gateway's data plane, not just accepted. Once enforced, the policy takes effect within seconds — gateway policies are hot-reloaded, nothing restarts. OpenShift Lightspeed already sends the logged-in user's token on every MCP request, so the assistant needs no reconfiguration: ask it anything as the admin, and it keeps answering — authentication only checks that the caller is a valid cluster user.
+The policy takes effect within seconds — gateway policies are hot-reloaded, nothing restarts. 
+
+OpenShift Lightspeed already sends the logged-in user's token on every MCP request, so the assistant needs no reconfiguration: ask it anything as the admin, and it keeps answering — authentication only checks that the caller is a valid cluster user.
 
 Requests without a token are rejected. You cannot test this through the assistant: OpenShift Lightspeed attaches the logged-in user's token to every tool call, so it cannot send an anonymous request even if it wanted to. But you can simulate one from the *Bastion*.
-
-The bastion has no direct route to the gateway's in-cluster Service, so forward a local port to it:
 
 [source,bash,role="execute"]
 ----
@@ -52,8 +50,6 @@ oc -n mcp-system port-forward svc/mcp-gateway-openshift-default 18080:8080 >/dev
 until curl -s -o /dev/null http://localhost:18080/; do sleep 1; done
 echo "port-forward ready"
 ----
-
-The forward must keep running while you execute other commands, so it goes to the background. Every direct gateway test from here on goes through `http://localhost:18080`. 
 
 Start by testing the gateway with no token:
 
@@ -82,7 +78,7 @@ EOF
 export GW_TOKEN=$(oc create token gateway-tester -n mcp-system --duration=8h)
 ----
 
-The token is exported as a shell variable. Repeat the request with the token attached:
+Repeat the request with the token attached:
 
 [source,bash,role="execute"]
 ----
@@ -99,17 +95,15 @@ This time the response is `200`: the service account's token is a valid OpenShif
 [#tool-authorization]
 == 2. Authorize tool calls with Kubernetes RBAC
 
-Authentication checks who is calling; authorization decides what they may do. This section delegates that decision to the cluster's RBAC — the same mechanism that already governs every other permission on the cluster. When the broker forwards a tool call to a registered MCP server, it adds `x-mcp-toolname` and `x-mcp-servername` headers and forwards the caller's token. An `AuthPolicy` on the internal `mcps` listener turns those headers into a `SubjectAccessReview` — the API behind `oc auth can-i` — asking: *can this user use the tool `pods_list` on the server `mcp-servers/openshift-mcp-server`?* The grants are ordinary `ClusterRole` and `ClusterRoleBinding` objects, so platform teams manage MCP tool access exactly like access to any other cluster resource.
+Authentication checks who is calling; authorization decides what they may do. This section delegates that decision to the cluster's RBAC — the same mechanism that already governs every other permission on the cluster. 
 
-NOTE: The Connectivity Link documentation shows authorization done with JWT claims from an identity provider such as Keycloak. This lab uses the Kubernetes-native `SubjectAccessReview` pattern instead, so tool access is managed with the cluster's own RBAC and no extra identity provider is needed.
+When the broker forwards a tool call to a registered MCP server, it adds `x-mcp-toolname` and `x-mcp-servername` headers and forwards the caller's token. An `AuthPolicy` on the internal `mcps` listener turns those headers into a `SubjectAccessReview` asking: _can this user use the tool <tool_name> on the server mcp-servers/<server_name>?_. Platform teams can manage MCP tool access exactly like access to any other cluster resource.
 
-Authorization only gets interesting when different callers get different answers, so the section starts by creating two test personas.
+Authorization gets interesting when different callers get different answers, so the section starts by creating two test personas.
 
 === Create the lab users
 
-The lab cluster already has an `HTPasswd` identity provider for the admin account, so the admin only adds the two lab users to it — they then log in through the same provider as the admin, and no new infrastructure is needed.
-
-First, find the Secret that backs the provider:
+The lab cluster already has an `HTPasswd` identity provider where we will add two example lab users to it. First, find the Secret that backs the provider:
 
 [source,bash,role="execute"]
 ----
@@ -131,7 +125,7 @@ oc create secret generic ${HTPASS_SECRET} --from-file=htpasswd=/tmp/htpasswd \
 
 The OAuth server mounts the htpasswd file from the Secret, so the new users become available as the change propagates to the OAuth pods — within a minute or so, with no rollout to wait for.
 
-Next, the group and the base permissions. The `team-a` group is what the tool authorization later in this section keys on, and `cluster-reader` lets both users browse the console and feed the assistant's query filters — the gateway policies of this module decide what their tool calls may do, not their cluster role. RBAC does not require its subjects to exist yet, so both commands work even before the users have ever logged in:
+Next, we will add users to groups and set the base permissions. The newly created `user1` will be part of the `team-a` group. Then, the `cluster-reader` role lets both users browse the console and feed the assistant's query filters.
 
 [source,bash,role="execute"]
 ----
@@ -139,16 +133,28 @@ oc adm groups new team-a user1
 oc adm policy add-cluster-role-to-user cluster-reader user1 user2
 ----
 
-NOTE: You may see warnings like _Warning: User 'userX' not found_ from these commands. That is expected: RBAC bindings do not require their subjects to exist yet, and the warnings disappear once each user has logged in for the first time.
+NOTE: You may see warnings like _Warning: User 'userX' not found_ from these commands. That is expected: RBAC bindings do not require their subjects to exist yet.
 
 Give the OAuth server a minute to pick up the new users. Their credentials, used for the rest of this module:
 
-* *user1* — *Username:* `user1`, *Password:* `user1pass` (member of the `team-a` group)
-* *user2* — *Username:* `user2`, *Password:* `user2pass` (no group)
+[cols="1,1,1,2"]
+|===
+|User |Username |Password |Group
+
+|*user1*
+|`user1`
+|`user1pass`
+|Member of the `team-a` group
+
+|*user2*
+|`user2`
+|`user2pass`
+|No group
+|===
 
 === Grant and enforce tool access
 
-First, the grants. The `mcp-tools-observer` role grants the `use` verb on the resource `mcp-servers/openshift-mcp-server` — the server's *namespaced* registration name, which is exactly what the broker puts in the `x-mcp-servername` header when forwarding a call, and the match must be exact. The resource names are the tool names *without* the `openshift_` federation prefix — the broker strips it before talking to the server. It is bound to the `team-a` group, so `user1` inherits it through their group membership. The admin role omits `resourceNames` entirely, which grants every tool on the server, and is bound to `system:cluster-admins`:
+Time to work on the grants. The `mcp-tools-observer` role grants the `use` verb on the resource `mcp-servers/openshift-mcp-server`. The resource names are the tool names without the _openshift_ federation prefix. It is bound to the `team-a` group, so `user1` inherits it through their group membership. The admin role omits `resourceNames` entirely, which grants every tool on the server, and is bound to `system:cluster-admins`:
 
 [source,bash,role="execute"]
 ----
@@ -198,7 +204,7 @@ subjects:
 EOF
 ----
 
-Then the policy. It is attached to the `mcps` listener and gated on the presence of the `x-mcp-toolname` header, so only tool-bound traffic is checked — tool listings and health checks pass through untouched. The `kubernetesTokenReview` identifies the caller, and the `kubernetesSubjectAccessReview` builds the RBAC check from the broker's headers:
+Then we will update the AuthPolicy. Only tool-bound traffic is checked — tool listings and health checks pass through untouched. The `kubernetesTokenReview` identifies the caller, and the `kubernetesSubjectAccessReview` builds the RBAC check from the broker's headers:
 
 [source,bash,role="execute"]
 ----
@@ -242,50 +248,58 @@ spec:
 EOF
 ----
 
-The `kubernetesTokenReview` carries the same explicit `audiences` as the previous policy, for the same reason. The `authorizationGroups` field matters: a `SubjectAccessReview` does not look up the caller's group memberships on its own, so the groups resolved by the TokenReview — including `team-a` — are passed along explicitly. Without it, only bindings to the user by name would match, and the group binding would never fire.
-
 === Test as each user
 
-The same question now gets a different answer depending on who is logged in. You will switch between three personas: the admin, `user1`, and `user2`. After each test, log out of the console — click your username in the top-right corner and select *Log out* — and log in as the next user.
+The same question now gets a different answer depending on who is logged in. You will switch between three personas: `admin`, `user1`, and `user2`. After each test, log out of the console.
 
-Start as the admin, the account you are logged in with. Clear chat and ask:
+Start as the admin, the account you are logged in with. *Clear chat* and ask:
 
 [source,role="copypaste"]
 ----
 What pods are running in the lightspeed-demo namespace?
 ----
 
-The call works: `system:cluster-admins` carries the built-in `cluster-admin` role, which matches any SubjectAccessReview.
+The call works. The `system:cluster-admins` group carries the built-in `cluster-admin` role, which matches any SubjectAccessReview.
 
-Log out and log in as `user1`:
+*Log out* and log in as `user1`:
 
 * *Username:* `user1`
 * *Password:* `user1pass`
 
-Open the chat, clear it, and ask the same question. The assistant calls one of the `openshift_pods_list` tools, the SubjectAccessReview matches the `mcp-tools-observer` grant through the `team-a` group binding, and the tool returns the pod list — the same answer the admin got.
+Open the chat, *clear* it, and ask the same question. 
 
-Log out and log in as `user2`:
+[source,role="copypaste"]
+----
+What pods are running in the lightspeed-demo namespace?
+----
+
+The assistant calls one of the OpenShift MCP tools, the SubjectAccessReview matches the `mcp-tools-observer` grant through the `team-a` group binding, and the tool returns the pod list — the same answer the admin got.
+
+*Log out* and log in as `user2`:
 
 * *Username:* `user2`
 * *Password:* `user2pass`
 
-Ask the same question again. This time the tool call is rejected with `403` before it reaches the server, and the assistant reports the failure as an opaque `unhandled errors in a TaskGroup` message — that is the gateway's rejection, not a broken deployment. Note that `user2` can still browse to *Workloads* -> *Pods* in the console and see the pods directly, thanks to the `cluster-reader` role granted earlier: the gateway governs the assistant's tool calls, not the user's console session.
+Ask the same question again:
 
-Finally, log out and log back in as the admin:
+[source,role="copypaste"]
+----
+What pods are running in the lightspeed-demo namespace?
+----
+
+This time the tool call is rejected before it reaches the server, and the assistant reports the failure — that is the gateway's rejection, not a broken deployment. 
+
+Note that `user2` can still browse to *Workloads* -> *Pods* in the console and see the pods in the `lightspeed-demo` namespace directly. The gateway governs the assistant's tool calls, not the user's console session.
+
+Finally, *log out* and log back in as `admin`:
 
 * *Username:* `{openshift_cluster_admin_username}`
 * *Password:* `{openshift_cluster_admin_password}`
 
-Open *MCP management* -> *Overview* and check the resources this module created: the `openshift-mcp-server` registration is listed as online, and the `mcp-auth-policy` and `mcp-tool-auth-policy` AuthPolicies are attached and *Enforced* — the dashboard view of everything you just applied.
-
-Having access to a tool is not the same as having access to everything the tool can touch — two independent layers decide that. The *gateway* decides **who may call which tool**, checking identity and group membership against the `mcp-tools-*` roles. The *cluster* decides **what the tool can actually do**: with `cluster_auth_mode = "kubeconfig"` set in the previous module, the MCP server talks to the Kubernetes API as its own service account — the one bound to `edit` — not as the calling user. The user's token is consumed at the gateway, and the Kubernetes API sees the server's service account. (The built-in server from the cluster interaction module works the other way, running every tool call with the logged-in user's own credentials.)
-
-Keep the policy in place — the whole point of this stack is that the layers accumulate. The assistant now answers the same question differently per persona: the admin and `user1` get the pod list, `user2` gets a rejection, and nobody had to reconfigure OpenShift Lightspeed or the MCP server to make that happen. The remaining modules keep building on top — rate limits, guardrails, tracing, and audit logs.
-
 [#rate-limit-tool-calls]
 == 3. Rate-limit tool calls
 
-A tool-calling agent can generate bursts of traffic: a single question can turn into a dozen tool calls, and a runaway loop can do far worse. To protect the gateway and the MCP servers behind it, attach a `RateLimitPolicy` to the broker's HTTP route — `mcp-gateway-route`, the route the `MCPGatewayExtension` created automatically when the gateway was deployed. This example allows 30 requests per minute, counted per identity, so each user gets a quota of their own:
+A tool-calling agent can generate bursts of traffic: a single question can turn into a dozen tool calls, and a runaway loop can do far worse. The `RateLimitPolicy` resrouce can be used to protect the gateway and the MCP servers behind it. This example allows 30 requests per minute, counted per identity, so each user gets a quota of their own:
 
 [source,bash,role="execute"]
 ----
@@ -310,9 +324,7 @@ spec:
 EOF
 ----
 
-The counter is a CEL expression over the request, and it keys on `x-mcp-verified-sub` — the header the gateway's own MCP layer stamps with the caller's identity after verifying the bearer token, the same verification the authentication policy relies on. Every identity gets a counter of its own: `user1`, `user2`, and the `gateway-tester` service account never share quota.
-
-Requests beyond the limit receive HTTP 429. The console cannot practically generate 30 requests, so exhaust the quota with a loop against the forwarded gateway port, carrying the `gateway-tester` token — the same kind of OpenShift token the assistant sends:
+Requests beyond the limit receive `429`. The console cannot practically generate 30 requests, so exhaust the quota with a loop in the bastion:
 
 [source,bash,role="execute"]
 ----
@@ -328,29 +340,23 @@ for i in $(seq 1 35); do
 done
 ----
 
-The first requests return `200`; once the quota is exhausted they return `429`. While `gateway-tester` is rate-limited, ask the assistant the same question in the console as the admin — your admin identity has a quota of its own, and the assistant answers normally. That isolation is the per-identity counter at work. A rejected request is a plain, minimal answer — status `429` and a `Too Many Requests` body, nothing that leaks why or for whom:
+The first requests return `200`; once the quota is exhausted they return `429`. That isolation is the per-identity counter at work, so a different user could still ask the same question and will not see any rate limit reached. The counter resets when the one-minute window rolls over.
 
-[source,bash,role="execute"]
-----
-curl -s -i -X POST http://localhost:18080/mcp \
-  -H 'Host: mcp-gateway-openshift-default.mcp-system.svc.cluster.local' \
-  -H "Authorization: Bearer ${GW_TOKEN}" \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
-----
-
-The counter resets when the one-minute window rolls over, so a `429` here means the quota from the loop is still in effect; wait a minute if it has already reset.
-
-Gateway policies are hot-reloaded: changes take effect within seconds, without restarting anything. Drop the limit to 5 requests per minute:
+Now, drop the limit to 5 requests per minute:
 
 [source,bash,role="execute"]
 ----
 oc get ratelimitpolicy mcp-gateway-ratelimit -n mcp-system -o json \
   | jq '.spec.limits["per-user"].rates[0].limit = 5' \
   | oc replace -f -
+----
+
+Repeat the same test to generate 30 requests:
+
+[source,bash,role="execute"]
+----
 sleep 15
-for i in $(seq 1 10); do
+for i in $(seq 1 35); do
   CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X POST http://localhost:18080/mcp \
     -H 'Host: mcp-gateway-openshift-default.mcp-system.svc.cluster.local' \
     -H "Authorization: Bearer ${GW_TOKEN}" \
@@ -373,6 +379,8 @@ oc get ratelimitpolicy mcp-gateway-ratelimit -n mcp-system -o json \
 
 == 4. What's next?
 
-The gateway now authenticates every caller, authorizes every tool call with Kubernetes RBAC, and rate-limits each identity. What it still does not do is look at the *content* of the tool calls: nothing yet would stop a user from asking the assistant to store personal data in a ConfigMap, or a tool response from carrying sensitive data back into the chat.
+The gateway now authenticates every caller, authorizes every tool call with Kubernetes RBAC, and rate-limits each identity. What it still does not do is look at the content of the tool calls: nothing yet would stop a user from asking the assistant to store personal data in a ConfigMap, or a tool response from carrying sensitive data back into the chat.
 
-That layer is the job of xref:module-14.adoc[Gateway Guardrails], which enables NeMo Guardrails on the gateway — content inspection of every tool call and tool response, blocking PII leakage and prompt injection attempts. After that, xref:module-15.adoc[Audit Logs and Traceability] wires up distributed tracing and shows where the audit records of agentic runs are stored.
+That layer is the job of xref:module-14.adoc[Gateway Guardrails], which enables NeMo Guardrails on the gateway — content inspection of every tool call and tool response, blocking PII leakage and prompt injection attempts. 
+
+After that, xref:module-15.adoc[Audit Logs and Traceability] wires up distributed tracing and shows where the audit records of agentic runs are stored.
