@@ -34,22 +34,22 @@ Now use the *Resources* box to search for the following custom resources:
 
 ==== *LLMProvider*
 
-In the *Resources* box, type `LLMProvider` and select it from the drop-down. You will see the `maas` provider listed. Click on it and open the *YAML* tab, where you should see something similar to the following:
+In the *Resources* box, type `LLMProvider` and select it from the drop-down. You will see the `maas-anthropic` provider listed. Click on it and open the *YAML* tab, where you should see something similar to the following:
 
 ----
 apiVersion: agentic.openshift.io/v1alpha1
 kind: LLMProvider
 metadata:
-  name: maas
+  name: maas-anthropic
 spec:
-  openAI:
+  anthropic:
     credentialsSecret:
-      name: llm-creds-maas
-    url: 'https://maas-rhdp.apps.maas.redhatworkshops.io/v1'
-  type: OpenAI
+      name: llm-creds-maas-anthropic
+    url: 'https://maas-rhdp.apps.maas.redhatworkshops.io'
+  type: Anthropic
 ----
 
-The provider points to the Model-as-a-Service (MaaS) endpoint and reads credentials from the `llm-creds-maas` secret. This secret was populated at provisioning time.
+The provider points to the Model-as-a-Service (MaaS) endpoint and reads credentials from the `llm-creds-maas-anthropic` secret. This secret was populated at provisioning time.
 
 NOTE: While connecting OpenShift Lightspeed to MaaS works, it is not an officially supported configuration, as it adds an additional layer between OpenShift Lightspeed and the provider. OpenShift Lightspeed supports direct connectivity with the chosen model provider.
 
@@ -64,15 +64,15 @@ metadata:
   name: default
 spec:
   llmProvider:
-    name: maas
-  model: claude-sonnet-4-6
+    name: maas-anthropic
+  model: claude-sonnet-5-5-a46b
   timeouts:
     analysisSeconds: 500
     executionSeconds: 500
     verificationSeconds: 500
 ----
 
-Notice the _model_ field (claude-sonnet-4-6) and the per-step _timeouts_. These can be tuned per agent. For example, you could define a _fast_ agent pointing to a smaller model for quick analysis and a _smart_ agent pointing to a more capable LLM for complex remediation, and reference them independently within the same run.
+Notice the _model_ field (claude-sonnet-5-5-a46b) and the per-step _timeouts_. These can be tuned per agent. For example, you could define a _fast_ agent pointing to a smaller model for quick analysis and a _smart_ agent pointing to a more capable LLM for complex remediation, and reference them independently within the same run.
 
 ==== *ApprovalPolicy*
 

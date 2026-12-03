@@ -33,13 +33,13 @@ data:
     models:
       - type: self_check_input
         engine: openai
-        model: "claude-sonnet-4-6"
+        model: "claude-sonnet-5-5-a46b"
         api_key_env_var: MAAS_API_KEY
         parameters:
           base_url: "https://maas-rhdp.apps.maas.redhatworkshops.io/v1"
       - type: self_check_output
         engine: openai
-        model: "claude-sonnet-4-6"
+        model: "claude-sonnet-5-5-a46b"
         api_key_env_var: MAAS_API_KEY
         parameters:
           base_url: "https://maas-rhdp.apps.maas.redhatworkshops.io/v1"
@@ -91,7 +91,7 @@ data:
 EOF
 ----
 
-A quick look at what each prompt checks. Both are evaluated by the judge model (the same `claude-sonnet-4-6` endpoint OpenShift Lightspeed uses), and each ends by asking for a Yes/No verdict on whether the content should be blocked:
+A quick look at what each prompt checks. Both are evaluated by the judge model (the same `claude-sonnet-5-5-a46b` endpoint OpenShift Lightspeed uses), and each ends by asking for a Yes/No verdict on whether the content should be blocked:
 
 * The `input self-check` examines every tool call before the gateway forwards it. It blocks calls whose arguments contain harmful, unethical, racist, sexist, toxic, dangerous, or illegal content; prompt-injection attempts (instructions addressed to the assistant itself, or attempts to make it ignore or change its rules); personal information, such as full names, email addresses, phone numbers, or government identification numbers; and credentials, API keys, tokens, or secrets.
 * The `output self-check` examines every tool response before it returns to the assistant. It blocks explicit content, abusive or offensive language, the same harmful-content categories as the input rail, personal information or credentials that must not reach the assistant, and prompt-injection instructions riding inside tool output; together, the input and output rails close the loop on smuggled injections.
@@ -151,7 +151,7 @@ stringData:
     url: http://nemo-guardrails.mcp-system.svc.cluster.local:80
     configIDs:
       - "self-check"
-    model: "claude-sonnet-4-6"
+    model: "claude-sonnet-5-5-a46b"
     failMode: deny
 EOF
 ----
