@@ -1,0 +1,371 @@
+= Appendix: Audit Logs and Traceability
+
+include::partial$console-access.adoc[]
+
+The previous modules built the gateway's defenses: it federates the MCP servers, authenticates every caller, authorizes each tool call with Kubernetes RBAC, rate-limits each identity, and its guardrails inspect the content of every call and response. This module is about what happened while those defenses did their work: the records that answer who did what, when, and how long it took. Two complementary records are collected here:
+
+* **Distributed traces** in Jaeger: the journey of every tool call, from the assistant through the gateway to the MCP server, with per-hop timing.
+* **Audit logs** in PostgreSQL: the durable, queryable record of what OpenShift Lightspeed did.
+
+Traces tell you how a request traveled; audit logs tell you what an agent did.
+
+[#tracing]
+== 1. Distributed tracing
+
+Both the MCP Gateway and OpenShift Lightspeed can emit OpenTelemetry traces. This section deploys a Jaeger instance that receives traces from both, so a single UI shows what happens to a request as it travels from the intelligent assistant through the gateway to the MCP server.
+
+The Jaeger OTLP receiver accepts two protocols with different transport security, matching the needs of its two producers. The gRPC port serves TLS with a certificate issued by the cluster's service CA (the OpenShift Lightspeed collector always exports over TLS and trusts that CA), while the HTTP port serves plain HTTP in the cluster, which is what the gateway sends:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jaeger-config
+  namespace: mcp-system
+data:
+  config.yaml: |
+    service:
+      extensions: [jaeger_storage, jaeger_query]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [jaeger_storage_exporter]
+    extensions:
+      jaeger_query:
+        storage:
+          traces: memory
+      jaeger_storage:
+        backends:
+          memory:
+            memory:
+              max_traces: 50000
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            tls:
+              cert_file: /etc/tls/tls.crt
+              key_file: /etc/tls/tls.key
+          http:
+            endpoint: 0.0.0.0:4318
+    processors:
+      batch:
+    exporters:
+      jaeger_storage_exporter:
+        trace_storage: memory
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  namespace: mcp-system
+  labels:
+    app: jaeger
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger
+  template:
+    metadata:
+      labels:
+        app: jaeger
+    spec:
+      containers:
+        - name: jaeger
+          image: quay.io/jaegertracing/jaeger:2.20.0
+          args: ["--config", "/etc/jaeger/config.yaml"]
+          ports:
+            - containerPort: 16686
+              name: ui
+            - containerPort: 4317
+              name: otlp-grpc
+            - containerPort: 4318
+              name: otlp-http
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 16686
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/jaeger
+            - name: tls
+              mountPath: /etc/tls
+      volumes:
+        - name: config
+          configMap:
+            name: jaeger-config
+        - name: tls
+          secret:
+            secretName: jaeger-otlp-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  namespace: mcp-system
+  labels:
+    app: jaeger
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: jaeger-otlp-tls
+spec:
+  selector:
+    app: jaeger
+  ports:
+    - name: otlp-grpc
+      port: 4317
+    - name: otlp-http
+      port: 4318
+    - name: ui
+      port: 16686
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: jaeger
+  namespace: mcp-system
+spec:
+  to:
+    kind: Service
+    name: jaeger
+  port:
+    targetPort: ui
+  tls:
+    termination: edge
+EOF
+----
+
+Wait for Jaeger to be ready:
+
+[source,bash,role="execute"]
+----
+oc rollout status deployment/jaeger -n mcp-system --timeout=300s
+----
+
+Then point the gateway at it. The `Kuadrant` custom resource created when Connectivity Link was installed controls the policy engines' observability: patching it with a tracing endpoint sends the Envoy data plane's traces to Jaeger:
+
+[source,bash,role="execute"]
+----
+oc patch kuadrant kuadrant -n kuadrant-system --type merge \
+  -p '{"spec":{"observability":{"enable":true,"tracing":{"defaultEndpoint":"http://jaeger.mcp-system.svc:4318","insecure":true}}}}'
+oc set env deployment/mcp-gateway -n mcp-system \
+  OTEL_EXPORTER_OTLP_ENDPOINT="http://jaeger.mcp-system.svc:4318" \
+  OTEL_EXPORTER_OTLP_INSECURE="true"
+----
+
+Finally, enable trace export for OpenShift Lightspeed. The operator runs an OpenTelemetry collector and by configuring the `OLSConfig` resource, we can make that collector forward the traces it receives to Jaeger:
+
+[source,bash,role="execute"]
+----
+oc patch olsconfig cluster --type merge \
+  -p '{"spec":{"audit":{"tracingEndpoint":"jaeger.mcp-system.svc:4317"}}}'
+oc rollout status deployment/lightspeed-otel-collector -n openshift-lightspeed --timeout=300s
+----
+
+Open the Jaeger UI in a new browser tab:
+
+https://jaeger-mcp-system.{openshift_cluster_ingress_domain}[window=blank]
+
+No questions have been asked since tracing was enabled, so there is not much to track yet. The landing page should look similar to this:
+
+image::jaeger-dashboard.png[The Jaeger dashboard landing page, align="center", link=self, window=blank]
+
+Now, go back to OpenShift Lightspeed, select *Troubleshooting mode* and generate some traffic. Ask the assistant a question that triggers several tool calls:
+
+[source,role="copypaste"]
+----
+Investigate my cluster's health
+----
+
+Once the assistant has answered, switch back to the *Jaeger dashboard* tab and fill the following fields:
+
+[cols="1,2"]
+|===
+|Search field |What to look for
+
+|*Service*
+|`mcp-gateway`: the gateway traces
+
+|*Operation*
+|`mcp-router.tool-call`: the tool calls
+|===
+
+Then, press *Find traces*. Several traces appear:
+
+image::jaeger-traces.png[The Jaeger search results listing gateway traces, align="center", link=self, window=blank]
+
+A few things are worth looking for:
+
+* Each tool call the model made is a span of its own: the assistant's tool picks, in order, with the gateway hops and server round-trips in between.
+* The width of each span is its duration: which tools answered fast, which one dominated the response time, and how much of it was the model thinking versus tools running.
+
+Open one of the traces. The trace view shows a waterfall of every span in the request's journey. Expand each step:
+
+image::trace.png[The waterfall view of a single trace, with one span per tool call, align="center", link=self, window=blank]
+
+Each step of the waterfall is a span emitted by the gateway's MCP router. This is what each one means, using a trace of an `openshift_pods_get` tool call as the example:
+
+[cols="1,3"]
+|===
+|Span |What it shows
+
+|`mcp-router.process`
+|The root span: the whole request as the router saw it, from the arrival of the headers to the response. Carries the tool name (`gen_ai.tool.name`) and the method (`gen_ai.operation.name=tools/call`).
+
+|`mcp-router.route-decision`
+|Where the router decides what to do with the request. The `mcp.route=tool-call` tag means a `tools/call` forwarded to a registered server.
+
+|`mcp-router.tool-call`
+|The forwarded call itself: resolving which backend server owns the tool, looking up the session, and the round-trip to the server.
+
+|`mcp-router.session-init`
+|Only on the first call to a server in a session: the `initialize` request the router sends through the gateway to open the backend session. The `mcp.server` tag names the server (`mcp-servers/openshift-mcp-server` here), and `mcp.session.id` identifies the session it established.
+|===
+
+Now, go back to the *Jaeger landing page* and fill the following fields to find the trace of the chatbot conversation, including the tool calls it made through the gateway:
+
+[cols="1,2"]
+|===
+|Search field |What to look for
+
+|*Service*
+|`lightspeed-app-server`: the assistant's traces
+
+|*Operation*
+|`request.lifecycle`: one trace per conversation request
+|===
+
+Then, press *Find traces*.
+
+We only asked once since we enabled tracing, so just one trace should appear. *Select* it:
+
+image::trace2.png[The trace of a chatbot conversation as seen from the assistant, align="center", link=self, window=blank]
+
+This is the same question from the assistant's point of view. The spans tell the story of its tool loop:
+
+[cols="1,3"]
+|===
+|Span |What it shows
+
+|`request.lifecycle`
+|The root span: the whole conversation request, from the question to the stored answer. Its events carry the original query and the token totals.
+
+|`request.rag`
+|Retrieval of the knowledge-base context for the question, if any is configured.
+
+|`request.history`
+|Retrieval of the conversation history for the session.
+
+|`chat <model>`
+|One model interaction: the provider and model, the token usage, and the completion (the moment the assistant decided which tools to call next, or composed the final answer).
+
+|`execute_tool <tool>`
+|One tool call, issued through the MCP Gateway. The span name carries the tool that was called.
+
+|`tool_result.inspection`
+|The safety inspection of the tool result before the model is allowed to see it; every response coming back from a tool is untrusted content until it has been checked.
+
+|`request.store`
+|Storing the conversation turn.
+|===
+
+Read the waterfall top to bottom and the assistant's reasoning rhythm is plain to see: a `chat` span where the model picks its tools, a burst of parallel `execute_tool` spans as it gathers data (each result inspected before the next step), then another `chat` to decide what to do with it, and so on until the final, longest `chat` span, where the model composes the answer it shows in the console.
+
+[#audit-logs]
+== 2. Audit logs in PostgreSQL
+
+In OpenShift Lightspeed every audit event is emitted as structured JSON to the emitting pod's stdout, and as an OpenTelemetry span when a collector is configured. Chat conversations are audited by the `lightspeed-service` component: one span set per request, covering the request lifecycle with the original query and the user ID, authentication, RAG retrieval, conversation history, and the model interaction with provider, token usage, and the model's completion. The trace ID is derived from the conversation ID, so a chat session correlates the same way an agentic run does.
+
+The chat audit stream is worth a look. It recorded every conversation of this lab, including the guardrails tests of the previous module (queries, refusals and all):
+
+[source,bash,role="execute"]
+----
+oc logs deployment/lightspeed-app-server -n openshift-lightspeed -c lightspeed-service-api | grep ols.audit | tail -3
+----
+
+Each line is one span in OTEL JSON format.
+
+Agentic runs also produce audit records. Each agentic run executes in a sandbox pod, and every log line the sandbox emits lands in a table in the PostgreSQL database, tagged with the run it belongs to. The table has five columns:
+
+[cols="1,3"]
+|===
+|Column |Content
+
+|`agentic_run_id`
+|the run's UUID, the same one embedded in the sandbox claim names the AgenticRun's status shows (`ls-analysis-<uuid>`, `ls-execution-<uuid>`)
+
+|`phase`
+|`analysis` or `execution`: which sandbox step emitted the record
+
+|`timestamp`
+|when the sandbox emitted the record
+
+|`event`
+|the event name, when the record carries one
+
+|`body`
+|the log line itself, as JSONB
+|===
+
+Create a fresh, tightly scoped run:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: agentic.openshift.io/v1alpha1
+kind: AgenticRun
+metadata:
+  name: audit-demo
+  namespace: openshift-lightspeed
+spec:
+  request: |
+    Record a note in the lightspeed-demo namespace.
+
+    1. Analysis: List the ConfigMaps in the lightspeed-demo namespace
+       and confirm there is no ConfigMap named audit-demo yet.
+    2. Execution: Create a ConfigMap named audit-demo in the
+       lightspeed-demo namespace with the data source=audit-module,
+       then read it back to verify it exists. Do not modify any
+       other resource.
+  analysis:
+    agent: default
+  execution:
+    agent: default
+EOF
+----
+
+Drive it through the console the same way as in the Autonomous Agents module: *Agentic Runs* -> *Agentic Runs*, open the `audit-demo` run, click *Approve Analysis* twice.
+
+Once it finishes, review the execution plan, and *Approve execution*.
+
+When the run completes, query the table from the bastion:
+
+[source,bash,role="execute"]
+----
+oc exec -n openshift-lightspeed deployment/lightspeed-postgres-server -- psql -U postgres \
+  -c 'SELECT agentic_run_id, phase, count(*) FROM templogs.logs GROUP BY 1,2 ORDER BY 1,2;'
+----
+
+Both phases of the run are there, one row per log record the sandboxes emitted. The recent records show what the execution sandbox actually did, line by line:
+
+[source,bash,role="execute"]
+----
+oc exec -n openshift-lightspeed deployment/lightspeed-postgres-server -- psql -U postgres \
+  -c 'SELECT timestamp, body FROM templogs.logs ORDER BY timestamp DESC LIMIT 12;'
+----
+
+The record holds the sandbox's own log output: the session banner naming the model and provider, every LLM call it made, every tool it used, and the outcome of each step. These are the same lines the *View Analysis logs* and *View Execution logs* links show in the console, but retained and queryable.
+
+This is traceability end to end: the AgenticRun custom resource says what was requested, the PostgreSQL audit log says what the agent did about it, and the Jaeger trace says how long each step took.
+
+== 3. Wrap-up
+
+At the start of this appendix, the assistant talked to MCP servers one at a time, and the only thing standing between the model and the cluster was the tools' own good behavior. Now every tool call passes one front door, and each one answers the same questions before it is allowed through: who is calling (a cluster token, validated on every request), what they may call (ordinary Kubernetes RBAC, per tool), how fast they may call (per-identity rate limits), and what flows through (guardrails on every call and every response). And when something still goes wrong (or a user questions a decision), the records are already there: distributed traces that show how each request traveled, and audit logs that show what the agent actually did.
+
+That is defense in depth for AI-assisted operations, and as this module showed, the records to prove it.

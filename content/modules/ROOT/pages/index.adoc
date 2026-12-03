@@ -25,7 +25,7 @@ The AI chatbot capability follows this architecture:
 
 image::ols-arch.png[OpenShift Lightspeed architecture, align="center", link=self, window=blank]
 
-You can also see that OpenShift Lightspeed talks to a model provider. In the case of this lab environment, the model used is *claude-sonnet*.
+You can also see that OpenShift Lightspeed talks to a model provider. In the case of this lab environment, the model used is *claude-sonnet-5-5*.
 
 There are five supported public model providers:
 
