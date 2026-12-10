@@ -1,0 +1,886 @@
+= Appendix: Agentic Runs with custom skills and MCP servers
+
+include::partial$console-access.adoc[]
+
+In the autonomous agents module, you let OpenShift Lightspeed autonomous agents loose on a problem with their default equipment: the sandbox pod, its cluster access, and whatever general knowledge the model carries. That works well for common platform problems, but it has two limits. The model knows nothing about _your_ organization's runbooks, and it can only touch the systems it can reach with `oc`.
+
+Both limits are addressed by the `tools` section of the `AgenticRun` custom resource:
+
+* **Skills** are packaged knowledge: runbooks, procedures, and domain guidance shipped as OCI images. During the Analysis step, the skill content is mounted into the sandbox and the agent reasons with it, the same way it would reason over the OpenShift documentation.
+* **MCP servers** are packaged reach: tools exposed over HTTP that the agent can call in any step. And because you deployed the xref:module-12.adoc[MCP Gateway] appendix, you already have the perfect place to serve them from: one broker URL, federating every registered MCP server behind it.
+
+Red Hat does not yet publish a Virtualization skill you can mount into an AgenticRun: the https://catalog.redhat.com/en/ai/skills/detail/agentic-skill-pack-for-red-hat-openshift-virtualization[agentic skill pack for OpenShift Virtualization] in the Red Hat AI catalog is a Developer Preview aimed at Claude Code and Cursor clients, not an OCI image. So in this module you write your own.
+
+The scenario: a virtual machine that should be running but never starts, because its disk cannot be provisioned. Diagnosing it takes three capabilities working together:
+
+* the *vm-troubleshoot* skill (which you will author): the runbook that tells the agent how to investigate a VM that will not start;
+* the *OpenShift MCP server* through the gateway: cluster state, events, resource inspection;
+* a *ticketing MCP server* (which you will also build): an integration with your incident management platform, so the agent can open a ticket documenting the root cause and the fix — a write to a system the cluster knows nothing about.
+
+You will run the scenario once manually, with the full toolbox, and then let a firing alert trigger it automatically through the Alerts Adapter you enabled in module 09.
+
+Most of the work in this module happens in the *Bastion* tab. The moments where you check things in the web console are called out as they come up.
+
+NOTE: This module requires the xref:module-09.adoc[autonomous agents] and xref:module-12.adoc[MCP Gateway] modules. The xref:module-13.adoc[Authentication and Authorization], xref:module-14.adoc[Guardrails], and xref:module-15.adoc[Audit Logs] appendices are optional — but complete this module while the gateway still accepts every caller, before applying module 13's authentication policy (see the NOTE in section 4).
+
+[#deploy-the-failing-vm]
+== 1. Deploy the failing VM and its monitor
+
+First, the victim. The following VM asks for its root disk on a storage class called `fast-local`, which does not exist in the cluster. The claim stays Pending, the VM's instance never starts, and the VM's own status tells you that something is wrong, but not why:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-broken
+  namespace: lightspeed-demo
+  labels:
+    app: lightspeed-demo
+spec:
+  runStrategy: Always
+  template:
+    metadata:
+      labels:
+        kubevirt.io/domain: vm-broken
+    spec:
+      domain:
+        cpu:
+          cores: 1
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+        resources:
+          requests:
+            memory: 1Gi
+      volumes:
+        - name: rootdisk
+          persistentVolumeClaim:
+            claimName: vm-broken-rootdisk
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vm-broken-rootdisk
+  namespace: lightspeed-demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: fast-local
+  resources:
+    requests:
+      storage: 10Gi
+EOF
+----
+
+Confirm the failure state:
+
+[source,bash,role="execute"]
+----
+oc get vm vm-broken -n lightspeed-demo
+oc get pvc vm-broken-rootdisk -n lightspeed-demo
+----
+
+The VM reports `ErrorUnschedulable` — its virt-launcher pod cannot schedule while the disk is unbound — and the claim is stuck in `Pending`. The events tell the real story:
+
+[source,bash,role="execute"]
+----
+oc describe pvc vm-broken-rootdisk -n lightspeed-demo | tail -5
+----
+
+----
+Used By:       virt-launcher-vm-broken-mrx42
+Events:
+  Type     Reason              Age                From                         Message
+  ----     ------              ----               ----                         -------
+  Warning  ProvisioningFailed  5s (x6 over 75s)  persistentvolume-controller  storageclass.storage.k8s.io "fast-local" not found
+----
+
+Next, give the VM a monitor. Platform monitoring does not alert on a VM that fails to start, so this is a job for a synthetic check: a small pod that watches the VM's instance and exposes the result as a metric. For that, user workload monitoring must be enabled:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-monitoring-config
+  namespace: openshift-monitoring
+data:
+  config.yaml: |
+    enableUserWorkload: true
+EOF
+----
+
+Wait for the user workload monitoring stack to roll out — the cluster monitoring operator takes a moment to create it — and label the demo namespace for monitoring:
+
+[source,bash,role="execute"]
+----
+until oc get statefulset prometheus-user-workload -n openshift-user-workload-monitoring >/dev/null 2>&1; do
+  echo "Waiting for the user workload monitoring stack to be created..."
+  sleep 10
+done
+oc wait --for=jsonpath='{.status.readyReplicas}'=1 statefulset/prometheus-user-workload -n openshift-user-workload-monitoring --timeout=300s
+oc label namespace lightspeed-demo openshift.io/user-monitoring=true
+----
+
+Now deploy the watchdog. It runs a loop that queries the VirtualMachineInstance API for `vm-broken`, writes `vm_not_running 1` when the instance is missing or not in Running phase, and serves the result as a metric. OpenShift's monitoring stack does not discover pods by annotation, so a `PodMonitor` tells the user workload Prometheus where to scrape:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vm-watchdog
+  namespace: lightspeed-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vm-watchdog-view
+  namespace: lightspeed-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: vm-watchdog
+    namespace: lightspeed-demo
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vm-watchdog-script
+  namespace: lightspeed-demo
+data:
+  check.py: |
+    import json
+    import ssl
+    import time
+    import urllib.request
+
+    TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    VMI_URL = ("https://kubernetes.default.svc/apis/kubevirt.io/v1/"
+               "namespaces/lightspeed-demo/virtualmachineinstances/vm-broken")
+
+    while True:
+        value = 1
+        try:
+            with open(TOKEN_PATH) as token_file:
+                token = token_file.read().strip()
+            request = urllib.request.Request(
+                VMI_URL, headers={"Authorization": f"Bearer {token}"})
+            context = ssl.create_default_context(cafile=CA_PATH)
+            with urllib.request.urlopen(request, timeout=10, context=context) as response:
+                vmi = json.load(response)
+            if vmi.get("status", {}).get("phase") == "Running":
+                value = 0
+        except Exception as error:
+            print(f"check failed: {error}", flush=True)
+        with open("/tmp/metrics", "w") as metrics_file:
+            metrics_file.write(f"vm_not_running {value}\n")
+        time.sleep(30)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vm-watchdog
+  namespace: lightspeed-demo
+  labels:
+    app: vm-watchdog
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vm-watchdog
+  template:
+    metadata:
+      labels:
+        app: vm-watchdog
+    spec:
+      serviceAccountName: vm-watchdog
+      containers:
+        - name: watchdog
+          image: registry.access.redhat.com/ubi9/ubi:latest
+          command: ["/bin/sh", "-c"]
+          args:
+            - python3 /scripts/check.py & python3 -m http.server 8080 --directory /tmp
+          ports:
+            - name: metrics
+              containerPort: 8080
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+      volumes:
+        - name: script
+          configMap:
+            name: vm-watchdog-script
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: vm-watchdog
+  namespace: lightspeed-demo
+spec:
+  selector:
+    matchLabels:
+      app: vm-watchdog
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+EOF
+----
+
+Wait for it to run and confirm the metric reports the failure:
+
+[source,bash,role="execute"]
+----
+oc wait --for=condition=Available deployment/vm-watchdog -n lightspeed-demo --timeout=180s
+sleep 35
+oc exec deploy/vm-watchdog -n lightspeed-demo -- cat /tmp/metrics
+----
+
+----
+vm_not_running 1
+----
+
+TIP: The check script logs every failed API call to the pod's stdout. If the metric ever disagrees with the VM's actual state, `oc logs deploy/vm-watchdog -n lightspeed-demo` shows why.
+
+NOTE: The alerting rule that turns this metric into a critical alert is deliberately applied only in the last section of this module. The Alerts Adapter you enabled in module 09 already acts on every critical alert, and applying the rule now would have it create a run before you have taught it the custom skill.
+
+[#author-the-skill]
+== 2. Author a custom Virtualization skill
+
+Skills use the open skill format (a `SKILL.md` with a name, a description, and the knowledge itself) that several agent ecosystems share. For OpenShift Lightspeed autonomous agents, a skill is an OCI image, and the `AgenticRun` references it by image and path. The https://github.com/openshift/agentic-skills[openshift/agentic-skills] repository is the reference for the layout.
+
+Create the skill. The runbook below is deliberately opinionated about VM troubleshooting: it tells the agent where to look, in which order, and what the common root causes are:
+
+[source,bash,role="execute"]
+----
+mkdir -p ~/vm-troubleshoot-skill/skills/vm-troubleshoot && cd ~/vm-troubleshoot-skill
+
+cat > skills/vm-troubleshoot/SKILL.md <<'EOF'
+---
+name: vm-troubleshoot
+description: >-
+  Runbook for diagnosing OpenShift Virtualization virtual machines that fail
+  to start or never reach Running state. Use when a VM is expected to be
+  running but its VirtualMachineInstance is missing, Pending, or not Running.
+---
+
+# Troubleshooting a virtual machine that will not start
+
+Follow the steps in order. Stop as soon as you have identified the root
+cause, then propose the smallest safe remediation.
+
+## Investigation procedure
+
+1. Read the VirtualMachine object (`kubevirt.io/v1`, kind VirtualMachine)
+   in the VM's namespace. Note `spec.runStrategy` (`Always` means the VM
+   should be running), the volumes, and any `status.conditions`.
+2. Check whether a VirtualMachineInstance exists with the same name.
+   - No VMI at all: the VM is not set to run, or creation is blocked.
+     Re-read `spec.runStrategy` and recent events on the VM.
+   - VMI present but not Running: continue with step 3.
+3. For every `persistentVolumeClaim` volume, read the PVC and its events.
+   A Pending PVC means the disk could not be provisioned:
+   - `storageclass.storage.k8s.io "..." not found`: the PVC references a
+     storage class that does not exist in the cluster.
+   - `no persistent volumes available`: no volume satisfies the size,
+     class, or access mode.
+   - `wait for first consumer`: normal for WaitForFirstConsumer classes;
+     check whether the virt-launcher pod can schedule.
+4. List the storage classes that DO exist before concluding anything about
+   storage. Compare names carefully: a wrong name is the most common cause
+   of unbound claims.
+5. If all PVCs are Bound, inspect the virt-launcher pod (named
+   `virt-launcher-<vm-name>-<suffix>`) and its events. Common failures:
+   image pull errors for containerDisk volumes, scheduling failures,
+   insufficient resources.
+6. Check the VM's namespace events for quota or limit-range rejections.
+
+## Common root causes, ordered by frequency
+
+| Symptom | Root cause | Remediation |
+| --- | --- | --- |
+| PVC Pending, unknown storage class | PVC references a nonexistent StorageClass | Recreate the PVC with an existing StorageClass; keep name, size, and access mode |
+| PVC Pending, no volumes available | Size or access mode unsatisfiable | Resize the claim or change the access mode |
+| VMI Pending, launcher pod Pending | Unbound PVC with immediate binding | Same as the first row |
+| Launcher pod ImagePullBackOff | containerDisk image not pullable | Fix the image reference or registry credentials |
+| VMI stays in Scheduling | Insufficient node resources | Free resources or adjust the VM's requests |
+
+## Rules
+
+- Analysis is read-only: propose changes, never apply them during analysis.
+- Prefer recreating the offending PVC over editing StorageClass objects.
+- After remediation, confirm the VMI reaches Running phase and the VM
+  reports ready.
+EOF
+----
+
+Then the Containerfile. Any base image works, because the skill is only files being mounted:
+
+[source,bash,role="execute"]
+----
+cat > Containerfile <<'EOF'
+FROM registry.access.redhat.com/ubi9/ubi-micro:9.5
+COPY skills/ /skills/
+EOF
+----
+
+Build the image and push it to the cluster's internal registry — the same pattern as the BYOK image in module 03 (skip the `dnf install` if you already installed podman there):
+
+[source,bash,role="execute"]
+----
+sudo dnf install -y podman
+cd ~/vm-troubleshoot-skill
+podman build -t vm-troubleshoot-skill:latest .
+----
+
+[source,bash,role="execute"]
+----
+oc patch configs.imageregistry.operator.openshift.io cluster --type merge -p '{"spec":{"defaultRoute":true}}' > /dev/null
+REGISTRY=$(oc get route default-route -n openshift-image-registry -o jsonpath='{.spec.host}')
+oc wait --for=condition=Available deployment/image-registry -n openshift-image-registry --timeout=180s
+TOKEN=$(oc create token builder -n lightspeed-demo --duration=8h)
+podman login -u builder -p $TOKEN $REGISTRY
+podman tag vm-troubleshoot-skill:latest $REGISTRY/lightspeed-demo/vm-troubleshoot-skill:latest
+podman push $REGISTRY/lightspeed-demo/vm-troubleshoot-skill:latest
+----
+
+The skill image is pulled by the sandbox pods, which run in the `openshift-lightspeed` namespace with per-run service accounts. Grant them pull access:
+
+[source,bash,role="execute"]
+----
+oc policy add-role-to-group system:image-puller system:serviceaccounts:openshift-lightspeed -n lightspeed-demo
+----
+
+NOTE: The command prints _Warning: Group 'system:serviceaccounts:openshift-lightspeed' not found_. That is expected: it is a virtual group representing every service account in that namespace. The role binding is created regardless.
+
+Inside the cluster, the image is known by its internal name, which is what the AgenticRun will reference in section 4.
+
+[#build-the-ticketing-server]
+== 3. Build and federate a custom ticketing MCP server
+
+The OpenShift MCP server behind your gateway covers cluster state. What it cannot do is reach systems the cluster knows nothing about — your ticketing platform, for instance. That takes an integration: this is the pattern a platform team follows for every external system they want agents to act on. Wrap the platform's API in a handful of well-named MCP tools, federate them through the gateway, and every MCP client in the organization gains the capability at once. The platform's credentials stay with the integration server, mounted from a Secret — they never reach the model, the run, or the gateway.
+
+Two pieces are involved:
+
+* `incident-api`: a small stand-in for the incident management platform — a REST service that stores tickets and requires an API key. In a real deployment you would not run this; the integration would point at ServiceNow, Jira, or whatever the organization uses. Swap the URL and the credentials, and nothing else changes.
+* `ticketing-mcp-server`: the integration itself — a FastMCP server with `create`, `get`, and `list` tools, which call the platform's REST API with the API key. Federated through the gateway's `tickets_` prefix, they become `tickets_create`, `tickets_get`, and `tickets_list`.
+
+Create both:
+
+[source,bash,role="execute"]
+----
+mkdir -p ~/ticketing-mcp && cd ~/ticketing-mcp
+
+cat > incident-api.py <<'EOF'
+import os
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+API_KEY = os.environ["INCIDENT_API_KEY"]
+app = FastAPI()
+tickets = {}
+
+
+class Ticket(BaseModel):
+    summary: str
+    description: str = ""
+    severity: str = "info"
+
+
+def check_key(api_key: str):
+    if api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid API key")
+
+
+@app.post("/tickets")
+def create_ticket(ticket: Ticket, x_api_key: str = Header()):
+    check_key(x_api_key)
+    number = len(tickets) + 1
+    tickets[number] = {"number": number, **ticket.model_dump(), "status": "open"}
+    return tickets[number]
+
+
+@app.get("/tickets")
+def list_tickets(x_api_key: str = Header()):
+    check_key(x_api_key)
+    return list(tickets.values())
+
+
+@app.get("/tickets/{number}")
+def get_ticket(number: int, x_api_key: str = Header()):
+    check_key(x_api_key)
+    if number not in tickets:
+        raise HTTPException(status_code=404, detail="ticket not found")
+    return tickets[number]
+EOF
+
+cat > server.py <<'EOF'
+import os
+import requests
+from mcp.server.fastmcp import FastMCP
+
+INCIDENT_API = os.environ.get(
+    "INCIDENT_API_URL", "http://incident-api.mcp-servers.svc.cluster.local:8080")
+API_KEY = os.environ["INCIDENT_API_KEY"]
+
+mcp = FastMCP("ticketing", host="0.0.0.0", port=8080)
+
+
+@mcp.tool()
+def create(summary: str, description: str = "", severity: str = "info") -> str:
+    """Open a new ticket in the incident management system."""
+    response = requests.post(
+        f"{INCIDENT_API}/tickets",
+        json={"summary": summary, "description": description, "severity": severity},
+        headers={"X-API-Key": API_KEY},
+        timeout=10,
+    )
+    response.raise_for_status()
+    ticket = response.json()
+    return (f"Ticket #{ticket['number']} created: {ticket['summary']} "
+            f"(severity {ticket['severity']}, status {ticket['status']})")
+
+
+@mcp.tool()
+def get(number: int) -> str:
+    """Read a ticket by number from the incident management system."""
+    response = requests.get(
+        f"{INCIDENT_API}/tickets/{number}", headers={"X-API-Key": API_KEY}, timeout=10)
+    response.raise_for_status()
+    ticket = response.json()
+    return (f"#{ticket['number']} [{ticket['status']}/{ticket['severity']}] "
+            f"{ticket['summary']}\n{ticket['description']}")
+
+
+@mcp.tool()
+def list() -> str:
+    """List all tickets in the incident management system."""
+    response = requests.get(f"{INCIDENT_API}/tickets",
+                            headers={"X-API-Key": API_KEY}, timeout=10)
+    response.raise_for_status()
+    lines = [f"#{t['number']} [{t['status']}/{t['severity']}] {t['summary']}"
+             for t in response.json()]
+    return "\n".join(lines) if lines else "No tickets."
+
+
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http")
+EOF
+
+cat > Containerfile <<'EOF'
+FROM registry.access.redhat.com/ubi9/python-312:latest
+RUN pip install --no-cache-dir "mcp>=1.9,<2.0" requests fastapi uvicorn
+COPY server.py incident-api.py /app/
+EXPOSE 8080
+CMD ["python3", "/app/server.py"]
+EOF
+----
+
+Both programs ship in one image; the deployments choose which to run. Build and push it to the internal registry, next to the skill image:
+
+[source,bash,role="execute"]
+----
+cd ~/ticketing-mcp
+podman build -t ticketing-mcp-server:latest .
+REGISTRY=$(oc get route default-route -n openshift-image-registry -o jsonpath='{.spec.host}')
+podman tag ticketing-mcp-server:latest $REGISTRY/lightspeed-demo/ticketing-mcp-server:latest
+podman push $REGISTRY/lightspeed-demo/ticketing-mcp-server:latest
+----
+
+Deploy both in the `mcp-servers` namespace, alongside the OpenShift MCP server from module 12. Note what is absent: no service account, no RBAC. This server never talks to the cluster — from the cluster's perspective, it is exactly as foreign as any SaaS platform:
+
+[source,bash,role="execute"]
+----
+oc policy add-role-to-group system:image-puller system:serviceaccounts:mcp-servers -n lightspeed-demo
+
+oc apply -f - <<'EOF'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: incident-api-key
+  namespace: mcp-servers
+stringData:
+  api-key: incident-demo-key
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-api
+  namespace: mcp-servers
+  labels:
+    app: incident-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: incident-api
+  template:
+    metadata:
+      labels:
+        app: incident-api
+    spec:
+      containers:
+        - name: api
+          image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/ticketing-mcp-server:latest
+          command: ["uvicorn", "incident-api:app", "--host", "0.0.0.0", "--port", "8080"]
+          workingDir: /app
+          env:
+            - name: INCIDENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: incident-api-key
+                  key: api-key
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incident-api
+  namespace: mcp-servers
+  labels:
+    app: incident-api
+spec:
+  selector:
+    app: incident-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ticketing-mcp-server
+  namespace: mcp-servers
+  labels:
+    app: ticketing-mcp-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ticketing-mcp-server
+  template:
+    metadata:
+      labels:
+        app: ticketing-mcp-server
+    spec:
+      containers:
+        - name: server
+          image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/ticketing-mcp-server:latest
+          env:
+            - name: INCIDENT_API_URL
+              value: http://incident-api.mcp-servers.svc.cluster.local:8080
+            - name: INCIDENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: incident-api-key
+                  key: api-key
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticketing-mcp-server
+  namespace: mcp-servers
+  labels:
+    app: ticketing-mcp-server
+spec:
+  selector:
+    app: ticketing-mcp-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+EOF
+----
+
+Now federate the MCP server through the gateway, exactly like the OpenShift MCP server in module 12: an `HTTPRoute` on the wildcard `mcps` listener, and an `MCPServerRegistration` that gives its tools the `tickets_` prefix. The stand-in platform itself stays internal — only the MCP integration is exposed:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ticketing-mcp-server
+  namespace: mcp-servers
+  labels:
+    mcp-server: 'true'
+spec:
+  hostnames:
+    - ticketing-mcp-server.mcp.internal
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      name: mcp-gateway
+      namespace: mcp-system
+      sectionName: mcps
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /mcp
+      backendRefs:
+        - name: ticketing-mcp-server
+          port: 8080
+---
+apiVersion: mcp.kuadrant.io/v1
+kind: MCPServerRegistration
+metadata:
+  name: ticketing-mcp-server
+  namespace: mcp-servers
+spec:
+  prefix: tickets_
+  path: /mcp
+  category:
+    - ticketing
+  hint: >-
+    Open, read, and list tickets in the incident management system.
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: ticketing-mcp-server
+    namespace: mcp-servers
+EOF
+----
+
+Wait for the deployments and the gateway registration to become ready:
+
+[source,bash,role="execute"]
+----
+oc wait --for=condition=Available deployment/incident-api -n mcp-servers --timeout=300s
+oc wait --for=condition=Available deployment/ticketing-mcp-server -n mcp-servers --timeout=300s
+oc wait --for=condition=Ready mcpsr/ticketing-mcp-server -n mcp-servers --timeout=300s
+----
+
+In the web console, open *MCP management* -> *Overview*. The `ticketing-mcp-server` is now listed alongside the OpenShift MCP server, so its tools — `tickets_create`, `tickets_get`, and `tickets_list` — are part of the gateway's combined catalog.
+
+[#run-it-manually]
+== 4. Run it manually with the full toolbox
+
+Before wiring the autonomous loop, drive the scenario once by hand so you can watch every moving part.
+
+First, a small RBAC preparation. Each step of a run executes in a sandbox pod with its own service account, created in the `openshift-lightspeed` namespace. Grant those service accounts edit access to the demo namespace, so the analysis can read the VM and the execution can fix it:
+
+[source,bash,role="execute"]
+----
+oc adm policy add-role-to-group edit system:serviceaccounts:openshift-lightspeed -n lightspeed-demo
+----
+
+NOTE: There is currently a gap when combining AgenticRuns with an *authenticated* gateway, as configured in xref:module-13.adoc[Authentication and Authorization]. An authenticated gateway requires the caller's OpenShift token on every tool call, but the moment the run presents its service-account token, the sandbox drops every federated tool — the broker cannot forward the per-tool RBAC declarations the sandbox demands for token-authenticated servers. Until the gateway forwards tool RBAC metadata, run this module with the gateway accepting every caller, as deployed in module 12. The `edit` grant for the sandbox service accounts above is required either way, because the execution step drives `kubectl` directly.
+
+TIP: If the agent ever seems to ignore the MCP tools, check the sandbox logs for lines like `Filtered MCP tool ... reason=missing_rbac_metadata` — that is the signature of a run whose MCP server entry carries a service-account-token header.
+
+Now the run itself. Everything this module built comes together in `spec.tools`: the skill image from section 2, and a single MCP server entry pointing at the gateway's broker. Note what the entry does _not_ have: an `Authorization` header. The sandbox treats MCP servers it authenticates with its own service-account token specially — it admits only tools that declare the Kubernetes RBAC they require, and the gateway's federated catalog cannot carry those declarations through the broker. Connected as an ordinary MCP client instead, the run receives the gateway's full tool catalog:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: agentic.openshift.io/v1alpha1
+kind: AgenticRun
+metadata:
+  name: vm-broken-troubleshoot
+  namespace: openshift-lightspeed
+spec:
+  request: |
+    The virtual machine vm-broken in namespace lightspeed-demo should be
+    running, but it never started. Diagnose why the VM is not running and
+    fix it.
+
+    1. Analysis: follow the vm-troubleshoot skill runbook. Inspect the VM,
+       its volumes, and the cluster state. Use the MCP tools served by the
+       gateway (openshift_*) where they fit. Identify the root cause and
+       propose the smallest safe remediation.
+    2. Execution: apply the remediation, keeping resource names unchanged.
+       Then open a ticket in the incident management system with the
+       tickets_create tool, documenting the root cause and the fix.
+    3. Verification: confirm the VM reaches Running state and that the
+       ticket exists in the incident management system (tickets_get).
+  analysis:
+    agent: default
+  execution:
+    agent: default
+  tools:
+    skills:
+      - image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/vm-troubleshoot-skill:latest
+        paths:
+          - /skills/vm-troubleshoot
+    mcpServers:
+      - name: mcp-gateway
+        url: http://mcp-gateway-openshift-default.mcp-system.svc.cluster.local:8080/mcp
+        timeoutSeconds: 30
+EOF
+----
+
+In the web console, go to *Agentic Runs* -> *Agentic Runs* and open the `vm-broken-troubleshoot` run. As in module 09, Analysis and Execution require your approval.
+
+Click *Approve Analysis* twice, then open *View Analysis logs* and watch the agent work. Two things are new compared to module 09:
+
+* the sandbox mounts the skill, and the agent works through the runbook's investigation procedure;
+* the tool calls go through the gateway: `openshift_` prefixed tools inspect the VM, its instance, its volumes, and events — every server registered behind the broker, available through a single URL.
+
+image::agentic-run.png[Agentic run view, align="center", link=self, window=blank]
+
+The analysis should converge on the root cause quickly: the `vm-broken-rootdisk` claim is Pending because the `fast-local` storage class does not exist, so the disk can never be provisioned and the VM can never start.
+
+Once analysis completes, review the remediation plan — recreating the claim with an existing storage class, keeping name, size, and access mode — and click *Execute remediation* twice. Follow along in *View Execution logs*: after fixing the claim, the agent calls `tickets_create` to record the incident — its first write to a system outside the cluster.
+
+image::ols-execution-logs.png[Execution logs of an AgenticRun, align="center", link=self, window=blank]
+
+Verification runs automatically. When the run reaches *Completed*, confirm the outcome from the bastion:
+
+[source,bash,role="execute"]
+----
+oc get vm vm-broken -n lightspeed-demo
+oc exec deploy/vm-watchdog -n lightspeed-demo -- cat /tmp/metrics
+oc exec deploy/incident-api -n mcp-servers -- python3 -c \
+  'import requests; print(requests.get("http://localhost:8080/tickets",
+  headers={"X-API-Key": "incident-demo-key"}).text)'
+----
+
+The VM reports `Running`, the watchdog metric has flipped to `vm_not_running 0`, and the ticket the agent opened is in the incident system:
+
+----
+[{"number":1,"summary":"vm-broken not running: unbound PVC (storage class fast-local not found)","description":"Recreated the vm-broken-rootdisk claim with an existing storage class; the VM is running again.","severity":"warning","status":"open"}]
+----
+
+TIP: If the run completes without a ticket, check the *Execution logs* for a `tickets_create` call or an MCP error, and confirm the registration is healthy with `oc get mcpsr ticketing-mcp-server -n mcp-servers` — the run continues even when an individual tool call fails.
+
+NOTE: Skills are used during the Analysis step only — they guide the investigation, not the execution. MCP servers, in contrast, are available in every step.
+
+[#close-the-loop]
+== 5. Close the loop: alert-triggered remediation
+
+Now for the fully autonomous version. The plan:
+
+. break the VM again, so the failure is back;
+. teach the Alerts Adapter the custom skill, by adding it to the adapter's `tools` configuration;
+. arm the alerting rule, so the watchdog metric turns into a firing critical alert.
+
+The adapter then does the rest: poll Alertmanager, see the alert, create the AgenticRun.
+
+Break the VM again — delete the resources and re-create them exactly as in section 1:
+
+[source,bash,role="execute"]
+----
+oc delete vm vm-broken -n lightspeed-demo
+oc delete pvc vm-broken-rootdisk -n lightspeed-demo --ignore-not-found
+
+oc apply -f - <<'EOF'
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-broken
+  namespace: lightspeed-demo
+  labels:
+    app: lightspeed-demo
+spec:
+  runStrategy: Always
+  template:
+    metadata:
+      labels:
+        kubevirt.io/domain: vm-broken
+    spec:
+      domain:
+        cpu:
+          cores: 1
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+        resources:
+          requests:
+            memory: 1Gi
+      volumes:
+        - name: rootdisk
+          persistentVolumeClaim:
+            claimName: vm-broken-rootdisk
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vm-broken-rootdisk
+  namespace: lightspeed-demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: fast-local
+  resources:
+    requests:
+      storage: 10Gi
+EOF
+----
+
+Next, extend the adapter configuration from module 09. The `tools.skills` list now carries two images: Red Hat's cluster-troubleshoot skill, and your Virtualization skill. Every run the adapter creates includes both:
+
+[source,bash,role="execute"]
+----
+oc patch configmap alerts-adapter-config -n openshift-lightspeed \
+  --type merge -p '{"data":{"config.yaml":"pollInterval: 30s\npostRunDelay: 1h\nfiltering:\n  allowedReceivers:\n    - critical\ndeduplication:\n  ignoredLabels:\n    - pod\n    - instance\n    - endpoint\n    - uid\ntools:\n  skills:\n    - image: quay.io/openshiftanalytics/agentic-skills:latest\n      paths:\n        - /skills/cluster-troubleshoot/investigate-alert\n    - image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/vm-troubleshoot-skill:latest\n      paths:\n        - /skills/vm-troubleshoot\n"}}'
+----
+
+Now arm the alert. This `PrometheusRule` is evaluated by the user workload Prometheus and turns the watchdog metric into a critical alert — the severity the adapter is authorized to act on:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: vm-broken-rules
+  namespace: lightspeed-demo
+spec:
+  groups:
+    - name: vm-broken
+      rules:
+        - alert: VMBrokenNotRunning
+          expr: vm_not_running > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: Virtual machine vm-broken is not running
+            description: >-
+              The virtual machine vm-broken in namespace lightspeed-demo was
+              expected to be running, but its VirtualMachineInstance is not
+              in Running phase.
+EOF
+----
+
+In the web console, navigate to *Observe* -> *Alerting* and switch to *All projects*. After about two minutes, the *VMBrokenNotRunning* alert moves from *Pending* to *Firing*.
+
+From there, everything is automatic. Within roughly a minute of the alert firing — the adapter polls Alertmanager every 30 seconds — a new run appears under *Agentic Runs* -> *Agentic Runs*, named `vmbrokennotrunning-lightspeed-demo-...`, labeled with the alert that triggered it:
+
+image::ols-agentic-run.png[Alert-triggered AgenticRun details, align="center", link=self, window=blank]
+
+Open the run and drive it as before: *Approve Analysis* twice, review the diagnosis and remediation plan, then *Execute remediation* twice. The request the adapter generated names the alert and lists the skills it was given, including `vm-troubleshoot` — the agent investigates with your runbook and its own cluster access, proposes the fix, and applies it after your approval. Verification completes, the run reaches *Completed*, and the watchdog metric flips back to `0`, which resolves the alert within minutes.
+
+NOTE: Adapter-created runs carry the configured skills, but not MCP servers: the alerts adapter's `tools` configuration supports `skills` only, even though the `AgenticRun` custom resource itself accepts `mcpServers`. That is why this module created the fully-equipped run manually in section 4. Any automation that creates `AgenticRun` resources directly — a script, a controller, or the `oc agentic` CLI — can attach MCP servers the same way you did.
+
+TIP: The `oc agentic run create` CLI plugin offers the same from the terminal: `oc agentic run create --request "..." --agent default` creates a run, and `oc agentic run watch` streams it to completion.
+
+[#whats-next]
+== 6. What's next?
+
+You have combined the three extension points of OpenShift Lightspeed autonomous agents into one workflow:
+
+* **Skills** gave the agent knowledge it did not have — an organization-specific runbook, mounted into the analysis sandbox from an OCI image you built.
+* **MCP servers through the gateway** gave the agent reach it did not have — the OpenShift tools for the cluster, and a ticketing integration for a platform the cluster cannot see, federated behind one URL and governed by everything you build in the gateway appendices.
+* **The Alerts Adapter** gave the workflow autonomy — a firing alert became an investigated, remediated, and verified incident without anyone opening a terminal.
+
+This is the last appendix of the lab. If you have not visited them yet, the xref:module-13.adoc[Authentication and Authorization], xref:module-14.adoc[Gateway Guardrails], and xref:module-15.adoc[Audit Logs and Traceability] appendices show how the same gateway enforces who may call which tool, inspects the content of every call, and records everything for audit. For the other sources of automatic AgenticRuns, revisit xref:module-10.adoc[AI-assisted cluster updates]. Or head back to the xref:module-11.adoc[key takeaways] to wrap up the lab.
