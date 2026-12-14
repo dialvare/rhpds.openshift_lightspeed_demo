@@ -28,40 +28,7 @@ Most of the work in this module happens in the *Bastion* tab. The moments where 
 
 The first building block is Red Hat OpenShift AI. It covers the three pieces the gateway stack needs: the MCP Lifecycle operator that manages MCPServer resources, the MCP catalog you will deploy the MCP server from, and the TrustyAI component that provides the guardrails around your MCP servers.
 
-Red Hat OpenShift AI is not yet published in the `redhat-operators` catalog on OpenShift 5. Add a snapshot of the 4.22 Red Hat Operators catalog in your cluster instead:
-
-[source,bash,role="execute"]
-----
-oc apply -f - <<'EOF'
-apiVersion: operators.coreos.com/v1alpha1
-kind: CatalogSource
-metadata:
-  name: redhat-operators-snapshot
-  namespace: openshift-marketplace
-spec:
-  sourceType: grpc
-  image: quay.io/rhpds/olm_snapshot_redhat_catalog:v4.22_2026_11_11
-  displayName: Red Hat Operators (4.22 Snapshot)
-  publisher: Red Hat AgnosticD
-  priority: -500
-  grpcPodConfig:
-    extractContent:
-      cacheDir: /tmp/cache
-      catalogDir: /configs
-    memoryTarget: "30Mi"
-    securityContextConfig: restricted
-EOF
-----
-
-Wait for the catalog to be ready:
-
-[source,bash,role="execute"]
-----
-oc wait catalogsource/redhat-operators-snapshot -n openshift-marketplace \
-  --for=jsonpath='{.status.connectionState.lastObservedState}'=READY --timeout=300s
-----
-
-Now install the operator itself:
+Install the operator from the `redhat-operators` catalog:
 
 [source,bash,role="execute"]
 ----
@@ -87,7 +54,7 @@ spec:
   channel: beta
   installPlanApproval: Automatic
   name: rhods-operator
-  source: redhat-operators-snapshot
+  source: redhat-operators
   sourceNamespace: openshift-marketplace
 EOF
 ----
@@ -279,7 +246,7 @@ The catalog records the deployment in the model registry, so the MCP servers das
 [#install-connectivity-link]
 == 3. Install Connectivity Link
 
-Connectivity Link is Red Hat's application connectivity product, built on Kuadrant. It provides the Gateway API implementation that the MCP Gateway routes traffic through, and it ships the Kuadrant policy engines, the `AuthPolicy` and `RateLimitPolicy` resources that enforce authentication, authorization, and rate limits. Since Connectivity Link 1.5, it also ships the MCP Gateway controller and its custom resources: the `mcp-gateway-controller` deployment in the `kuadrant-system` namespace and the `mcp.kuadrant.io` resource types used in the rest of this module.
+Connectivity Link is Red Hat's application connectivity product, built on Kuadrant. It provides the Gateway API implementation that the MCP Gateway routes traffic through, and it ships the Kuadrant policy engines, the `AuthPolicy` and `RateLimitPolicy` resources that enforce authentication, authorization, and rate limits. Installing the Connectivity Link 1.5 Operator also automatically deploys the MCP Gateway controller and its custom resources. 
 
 Start by creating the GatewayClass, which tells the cluster which controller implements Gateway API resources:
 
@@ -362,7 +329,7 @@ oc wait kuadrant/kuadrant --for="condition=Ready=true" -n kuadrant-system --time
 [#deploy-mcp-gateway]
 == 4. Deploy the MCP Gateway
 
-With Connectivity Link Operator installed, and the MCP Gateway controller in place, the MCP Gateway resource is ready to be deployed. Confirm that the controller is running:
+Installing the Connectivity Link Operator in the previous section deployed the MCP Gateway controller automatically. Before configuring your gateway, confirm that the controller is running:
 
 [source,bash,role="execute"]
 ----
@@ -371,10 +338,10 @@ oc wait --for=condition=Available deployment/mcp-gateway-controller -n kuadrant-
 
 Now create the `Gateway` and the `MCPGatewayExtension` that activates the gateway on it. The design is worth understanding before you apply it:
 
-* The `mcp` listener has the gateway's own hostname and serves the broker, the endpoint that MCP clients like OpenShift Lightspeed talk to. The broker presents the combined tool catalog of every registered server and forwards each tool call to the right one.
-* The `mcps` listener is a wildcard listener where every registered MCP server attaches with its own hostname, keeping each server's traffic on its own route.
+* The `mcp` listener has the gateway's own hostname and receives requests from MCP clients like OpenShift Lightspeed. Two components serve it: the *broker* presents the combined tool catalog of every registered server as if the gateway were a single MCP server, and the *router* identifies the target MCP server for each tool call and tells Envoy where to send it.
+* The `mcps` listener is a wildcard listener where every registered MCP server's `HTTPRoute` attaches with its own hostname, keeping each server's traffic on its own route.
 
-The `MCPGatewayExtension` ties the two together on the `mcp` listener and manages the HTTPRoutes the gateway needs:
+The `MCPGatewayExtension` connects the broker and router to the `mcp` listener and automatically creates the `mcp-gateway-route` `HTTPRoute`, which routes `/mcp` traffic to the broker service. The registered servers' `HTTPRoute` resources in the next sections are created separately and attach to the `mcps` listener:
 
 [source,bash,role="execute"]
 ----
@@ -675,7 +642,7 @@ oc wait --for=condition=Ready mcpsr/gitmcp-mcp-server -n mcp-servers --timeout=3
 [#configure-ols]
 == 7. Point OpenShift Lightspeed at the gateway
 
-The last step is to rewire OpenShift Lightspeed: instead of the built-in MCP server, the assistant should use the gateway's broker as its MCP server. Two details in this configuration do a lot of work:
+The last step is to rewire OpenShift Lightspeed: instead of the built-in MCP server, the assistant should use the gateway's MCP endpoint as its MCP server. Two details in this configuration do a lot of work:
 
 * The `Authorization` header is set to `kubernetes`, so OpenShift Lightspeed forwards the logged-in user's bearer token on every tool call.
 * The `introspectionEnabled` flag is set to `false`, which shuts down the operator-managed OpenShift MCP server.
