@@ -84,8 +84,10 @@ for deployment in san-array-api storage-mcp-server csi-sim incident-api ticketin
         -n mcp-servers --timeout=300s
 done
 
-echo "-- Linking the incident dashboard into the web console"
-DASHBOARD_URL="https://$(oc get route incident-dashboard -n mcp-servers \
+echo "-- Linking the dashboards into the web console"
+INCIDENT_URL="https://$(oc get route incident-dashboard -n mcp-servers \
+    -o jsonpath='{.spec.host}')"
+STORAGE_URL="https://$(oc get route storage-dashboard -n mcp-servers \
     -o jsonpath='{.spec.host}')"
 oc apply -f - <<EOF
 apiVersion: console.openshift.io/v1
@@ -93,12 +95,25 @@ kind: ConsoleLink
 metadata:
   name: incident-dashboard
 spec:
-  href: ${DASHBOARD_URL}
+  href: ${INCIDENT_URL}
   location: ApplicationMenu
   applicationMenu:
     section: OpenShift Lightspeed Demo
     name: 🎫 Incident management
   text: 🎫 Incident management
+EOF
+oc apply -f - <<EOF
+apiVersion: console.openshift.io/v1
+kind: ConsoleLink
+metadata:
+  name: storage-dashboard
+spec:
+  href: ${STORAGE_URL}
+  location: ApplicationMenu
+  applicationMenu:
+    section: OpenShift Lightspeed Demo
+    name: 🗄️ Storage arrays
+  text: 🗄️ Storage arrays
 EOF
 
 cat <<'EOF'

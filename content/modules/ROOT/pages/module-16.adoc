@@ -30,7 +30,7 @@ NOTE: This module requires the xref:module-09.adoc[autonomous agents] and xref:m
 
 In a real environment, all of these systems already exist: the SAN array sits in the datacenter, its vendor's CSI driver runs in the cluster, the incident platform is a SaaS somewhere, and a platform team has built MCP integrations for the systems the agents need to reach. This lab ships a simulation of that whole landscape:
 
-* `san-array-api` — the management API of a fictional SAN array, `cab-7`, in the same shape as the REST API of a real array. Its pool `gold-01` is at 100% capacity: every volume provisioning request is rejected. That is the root cause the agent will have to find.
+* `san-array-api` — the management API of a fictional SAN array, `cab-7`, in the same shape as the REST API of a real array. Its pool `gold-01` is at 100% capacity: every volume provisioning request is rejected. That is the root cause the agent will have to find. The array also serves a read-only dashboard at its route, linked into the web console's *Applications* menu as *Storage arrays*.
 * `storage-mcp-server` — the MCP integration for that API, exposing `list_arrays`, `get_pool`, `list_events`, and `add_capacity` tools. The array's API key stays with the integration server, mounted from a Secret — it never reaches the model, the run, or the gateway.
 * `csi-sim` — the array vendor's CSI driver, in stand-in form. It watches PVCs on the `san-gold` storage class, asks the array to provision volumes, and posts the provisioning events on the PVC — including the failures. While the pool is exhausted, every PVC stays `Pending`; the moment the pool has free capacity, it provisions the volume and the PVC binds. Like a real CSI node driver, it runs privileged: it creates the volume directories on the node and SELinux-labels them so the VM's launcher pod can use them.
 * `incident-api` and `ticketing-mcp-server` — a stand-in incident management platform and its MCP integration, exactly as a ServiceNow or Jira integration would look: swap the URL and the credentials, and nothing else changes. The platform also serves a small read-only dashboard at its route, and the script links it into the web console's *Applications* menu as *Incident management*.
@@ -151,6 +151,8 @@ Events:
 ----
 
 Notice how far cluster-side evidence takes you, and where it stops. The storage class exists. The provisioner is running. The error names a system the cluster cannot see: array `cab-7`, pool `gold-01`, no free capacity. From inside the cluster there is nothing left to inspect — the root cause, and the fix, live on the array. This is exactly the point where an agent equipped only with `oc` would have to guess.
+
+You can see what the agent cannot: in the web console, open the *Applications* menu — the grid icon in the top-right corner — and click *Storage arrays* under the *OpenShift Lightspeed Demo* section. The dashboard shows pool `gold-01` with its capacity bar pinned at 100% and the array's event log telling the same story as the PVC events. Keep it open for section 5: when the agent expands the pool, the bar moves on screen.
 
 [#federate-the-servers]
 == 3. Federate the external MCP servers
@@ -516,7 +518,7 @@ And the ticket the agent opened is in the incident system:
 
 NOTE: The ticket's wording, severity, and the exact amount of capacity added are the agent's choice — expect your run to phrase them slightly differently, and occasionally to add observations of its own (one run even noted the unrelated `rhel9-demo` image pull failure in the ticket).
 
-You can also watch the ticket land in the incident platform's own interface. In the web console, click the *Applications* menu — the grid icon in the top-right corner — and open *Incident management* under the *OpenShift Lightspeed Demo* section. The dashboard lists every ticket in the platform and refreshes every few seconds. Re-run the last step of the module and keep the dashboard open: the moment the agent calls `tickets_create`, its ticket appears on screen — a write to an external system, visible in that system's UI.
+You can also watch the ticket land in the incident platform's own interface. In the web console, click the *Applications* menu — the grid icon in the top-right corner — and open *Incident management* under the *OpenShift Lightspeed Demo* section. The dashboard lists every ticket in the platform and refreshes every few seconds. Re-run the last step of the module and keep the dashboard open: the moment the agent calls `tickets_create`, its ticket appears on screen — a write to an external system, visible in that system's UI. The *Storage arrays* dashboard tells the same story from the other side: the moment the agent calls `storage_add_capacity`, pool `gold-01` gains free space and its capacity bar turns from red to green.
 
 TIP: If the run completes without a ticket, check the *Execution logs* for a `tickets_create` call or an MCP error, and confirm the registrations are healthy with `oc get mcpsr -n mcp-servers` — the run continues even when an individual tool call fails.
 
