@@ -2,41 +2,31 @@
 
 include::partial$console-access.adoc[]
 
-In the autonomous agents module, you let OpenShift Lightspeed autonomous agents loose on a problem with their default equipment: the sandbox pod, its cluster access, and whatever general knowledge the model carries. That works well for common platform problems, but it has two limits. The model knows nothing about _your_ organization's runbooks, and it can only touch the systems it can reach with `oc`.
+OpenShift Lightspeed autonomous agents confront a problem with their default equipment: their cluster access via MCP, and whatever general knowledge the model carries. That works well for common platform problems, but it has two limits. The model knows nothing about _your_ organization's runbooks, and it can only touch your cluster.
 
-Both limits are addressed by the `tools` section of the `AgenticRun` custom resource:
+Both limits can be overcome by adjusting the `AgenticRun` custom resource:
 
-* **Skills** are packaged knowledge: runbooks, procedures, and domain guidance shipped as OCI images. During the Analysis step, the skill content is mounted into the sandbox and the agent reasons with it, the same way it would reason over the OpenShift documentation.
-* **MCP servers** are packaged reach: tools exposed over HTTP that the agent can call in any step. And because you deployed the xref:module-12.adoc[MCP Gateway] appendix, you already have the perfect place to serve them from: one broker URL, federating every registered MCP server behind it.
+* **Skills**: runbooks, procedures, and domain guidance shipped as OCI images. During the Analysis step, the skill content is mounted into the sandbox and the agent reasons with it.
+* **External MCP servers**: additional tools for systems outside the cluster, exposed through the MCP Gateway, federating every registered MCP server behind it.
 
-Red Hat does not yet publish a Virtualization skill you can mount into an AgenticRun: the https://catalog.redhat.com/en/ai/skills/detail/agentic-skill-pack-for-red-hat-openshift-virtualization[agentic skill pack for OpenShift Virtualization] in the Red Hat AI catalog is a Developer Preview aimed at Claude Code and Cursor clients, not an OCI image. So in this module you write your own.
+The scenario: a virtual machine that should be running but never starts because its disk cannot be provisioned. Everything in the cluster looks healthy: the storage class exists, the provisioner runs, but the failure message names a system the cluster knows nothing about — the storage array on the storage area network (SAN), outside the cluster, which has run out of capacity.
 
-The scenario: a virtual machine that should be running but never starts, because its disk cannot be provisioned. The twist that makes it interesting: everything the cluster can see looks healthy. The storage class exists, the provisioner runs, and the failure message names a system the cluster knows nothing about — the SAN storage array backing the storage class, which has run out of capacity. Diagnosing it takes two runbooks and three toolsets working together:
+Diagnosing and fixing it takes two runbooks and three toolsets working together:
 
-* the *vm-troubleshoot* skill (which you will author): the runbook for a VM that will not start — and for recognizing when the answer is not in the cluster at all;
-* the *storage-escalation* skill (also yours): the escalation runbook for the SAN array, with the procedure for diagnosing capacity problems through the array's own tools;
-* the *OpenShift MCP server* through the gateway: cluster state, events, resource inspection;
-* a *storage MCP server*: an integration with the array's management API — pools, capacity, and the array's event log, read _and_ written entirely outside the cluster;
-* a *ticketing MCP server*: an integration with the incident management platform, so the agent can open a ticket documenting the root cause and the fix — another write to a system the cluster cannot see.
+* The *OpenShift MCP server* through the gateway: to inspect cluster state, events, and resources.
+* The *vm-troubleshoot* skill (which you will author): the runbook for a VM that will not start and for recognizing when the answer is not in the cluster at all.
+* The *storage-escalation* skill (also yours): the escalation runbook for the SAN array, with the procedure for diagnosing capacity problems through the array's own tools.
+* A *storage MCP server*: an integration with the array's management API — pools, capacity, and the array's event log, read _and_ written entirely outside the cluster.
+* A *ticketing MCP server*: an integration with the external incident management platform, so the agent can open a ticket documenting the root cause and the fix.
 
-The storage array, its CSI driver, the incident platform, and both integration servers are pre-existing components of this lab: one script installs all of them in the next section. What is yours is the work a platform team would do around them: federate the MCP servers through the gateway, author the skills, and drive the run.
+The storage array, its CSI driver, the incident ticketing platform, and both integration servers are pre-existing components of this lab: one script installs all of them in the next section. What is yours is the work a platform team would do around them: federate the MCP servers through the gateway, author the skills, and drive the run.
 
-Most of the work in this module happens in the *Bastion* tab. The moments where you check things in the web console are called out as they come up.
-
-NOTE: This module requires the xref:module-09.adoc[autonomous agents] and xref:module-12.adoc[MCP Gateway] modules. The xref:module-13.adoc[Authentication and Authorization], xref:module-14.adoc[Guardrails], and xref:module-15.adoc[Audit Logs] appendices are optional — but complete this module while the gateway is still in its module-12 state. Two things break the run otherwise. The sandbox connects to the gateway without credentials, so an authenticated gateway drops every federated tool from the run. And the guardrails sit in the tool-call path and fail closed: if the guardrails service cannot reach its judge model, every tool call returns `503` with `guardrails_check_unavailable` and the analysis fails. If you have already applied modules 13 or 14, undo their gateway configuration first: delete the `AuthPolicy` and `RateLimitPolicy` resources in `mcp-system`, delete the `NemoGuardrails` custom resource, the `mcp-gateway-guardrails` secret, and the `mcp.kuadrant.io/guardrails-ref` annotation on the `MCPGatewayExtension`, and restart the `mcp-gateway` deployment in `mcp-system`. See also the NOTE in section 5.
+NOTE: The sandbox connects to the gateway without credentials, so an authenticated gateway drops every federated tool from the run. And the guardrails sit in the tool-call path and fail closed: if the guardrails service cannot reach its judge model, every tool call returns `guardrails_check_unavailable` and the analysis fails. Delete the `AuthPolicy` and `RateLimitPolicy` resources in `mcp-system`, delete the `NemoGuardrails` custom resource, the `mcp-gateway-guardrails` secret, and the `mcp.kuadrant.io/guardrails-ref` annotation on the `MCPGatewayExtension`, and restart the `mcp-gateway` deployment in `mcp-system`.
 
 [#set-up-the-infrastructure]
-== 1. Set up the simulated infrastructure
+== 1. Set up the infrastructure
 
-In a real environment, all of these systems already exist: the SAN array sits in the datacenter, its vendor's CSI driver runs in the cluster, the incident platform is a SaaS somewhere, and a platform team has built MCP integrations for the systems the agents need to reach. This lab ships a simulation of that whole landscape:
-
-* `san-array-api` — the management API of a fictional SAN array, `cab-7`, in the same shape as the REST API of a real array. Its pool `gold-01` is at 100% capacity: every volume provisioning request is rejected. That is the root cause the agent will have to find. The array also serves a read-only dashboard at its route, linked into the web console's *Applications* menu as *Storage arrays*.
-* `storage-mcp-server` — the MCP integration for that API, exposing `list_arrays`, `get_pool`, `list_events`, and `add_capacity` tools. The array's API key stays with the integration server, mounted from a Secret — it never reaches the model, the run, or the gateway.
-* `csi-sim` — the array vendor's CSI driver, in stand-in form. It watches PVCs on the `san-gold` storage class, asks the array to provision volumes, and posts the provisioning events on the PVC — including the failures. While the pool is exhausted, every PVC stays `Pending`; the moment the pool has free capacity, it provisions the volume and the PVC binds. Like a real CSI node driver, it runs privileged: it creates the volume directories on the node and SELinux-labels them so the VM's launcher pod can use them.
-* `incident-api` and `ticketing-mcp-server` — a stand-in incident management platform and its MCP integration, exactly as a ServiceNow or Jira integration would look: swap the URL and the credentials, and nothing else changes. The platform also serves a small read-only dashboard at its route, and the script links it into the web console's *Applications* menu as *Incident management*.
-* the `san-gold` StorageClass — provisioner `san.example.com/csi`, parameters pointing at array `cab-7`, pool `gold-01`.
-
-The script also exposes the internal image registry and grants pull access to the service accounts that will need it. Run it from the bastion:
+In a real environment, all of these systems already exist: the SAN array sits in the datacenter, its vendor's CSI driver runs in the cluster, the incident ticketing platform is a SaaS somewhere, and a platform team has built MCP integrations for the systems the agents need to reach. This lab ships a script that configures the landscape:
 
 [source,bash,role="execute"]
 ----
@@ -45,17 +35,16 @@ cd rhpds.openshift_lightspeed_demo
 ./setup/module-16/setup.sh
 ----
 
-The script builds two container images, pushes them to the cluster's internal registry, and deploys everything. It takes a few minutes; the last line prints a summary of what was created.
+The script builds the container images needed and deploys everything. It takes a few minutes; the last line prints a summary of what was created.
 
-Note what the script does *not* do: neither MCP server is exposed through the gateway yet. Federation is yours — that is section 3. Confirm the infrastructure is up:
+Once it finishes, verify everything is in place:
 
 [source,bash,role="execute"]
 ----
 oc get deployments -n mcp-servers
-oc get storageclass san-gold
 ----
 
-Alongside the `openshift-mcp-server` from module 12 you should see five new deployments, all ready:
+Alongside other resources from previous modules, you should see five new deployments, all ready:
 
 ----
 NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
@@ -68,15 +57,36 @@ ticketing-mcp-server   1/1     1            1           5m
 
 And the storage class the scenario revolves around:
 
+[source,bash,role="execute"]
+----
+oc get storageclass san-gold
+----
+
+The storage class is ready for the virtual machine to consume:
+
 ----
 NAME       PROVISIONER          RECLAIMPOLICY   VOLUMEBINDINGMODE   ALLOWVOLUMEEXPANSION   AGE
 san-gold   san.example.com/csi  Delete          Immediate           false                  5m
 ----
 
+Everything is ready, but first let's take a look at our external systems. Start by checking the SAN storage array status:
+
+https://storage-dashboard-mcp-servers.{openshift_cluster_ingress_domain}[window=blank]
+
+The cabin is healthy, but the pool `gold-01` is full:
+
+image::storage-dashboard.png[Storage array dashboard: pool gold-01 at 100% capacity, align="center", link=self, window=blank]
+
+Before moving on, check that our incident platform is still empty:
+
+https://incident-dashboard-mcp-servers.{openshift_cluster_ingress_domain}[window=blank]
+
+image::ticketing-dashboard.png[Incident platform dashboard with no tickets yet, align="center", link=self, window=blank]
+
 [#deploy-the-failing-vm]
 == 2. Deploy the failing VM
 
-First, the victim. The following VM asks for its root disk on the `san-gold` storage class — which exists, and is backed by the (currently exhausted) array:
+Next, the victim. The following VM asks for its root disk on the `san-gold` storage class — which exists, and is backed by the (currently exhausted) SAN array:
 
 [source,bash,role="execute"]
 ----
@@ -134,7 +144,9 @@ oc get vm vm-broken -n lightspeed-demo
 oc get pvc vm-broken-rootdisk -n lightspeed-demo
 ----
 
-The VM reports `ErrorUnschedulable` — its virt-launcher pod cannot schedule while the disk is unbound — and the claim is stuck in `Pending`. The events tell the real story, once the CSI driver's polling cycle has run:
+The VM reports `ErrorUnschedulable`. Its virt-launcher pod cannot schedule while the disk is unbound and the claim is stuck in `Pending`.
+
+The events tell the real story, once the CSI driver's polling cycle has run:
 
 [source,bash,role="execute"]
 ----
@@ -150,16 +162,12 @@ Events:
   Warning  ProvisioningFailed    21s (x2 over 41s)  san-csi-sim                  failed to provision volume with StorageClass "san-gold": rpc error: array cab-7 pool gold-01: insufficient free capacity (10.0 TiB used of 10.0 TiB)
 ----
 
-Notice how far cluster-side evidence takes you, and where it stops. The storage class exists. The provisioner is running. The error names a system the cluster cannot see: array `cab-7`, pool `gold-01`, no free capacity. From inside the cluster there is nothing left to inspect — the root cause, and the fix, live on the array. This is exactly the point where an agent equipped only with `oc` would have to guess.
-
-You can see what the agent cannot: in the web console, open the *Applications* menu — the grid icon in the top-right corner — and click *Storage arrays* under the *OpenShift Lightspeed Demo* section. The dashboard shows pool `gold-01` with its capacity bar pinned at 100% and the array's event log telling the same story as the PVC events. Keep it open for section 5: when the agent expands the pool, the bar moves on screen.
-
 [#federate-the-servers]
 == 3. Federate the external MCP servers
 
-Both integration servers are running, but no agent can reach them yet: from the gateway's point of view, a federated MCP server is an `HTTPRoute` exposing it, plus an `MCPServerRegistration` telling the broker where to find it and which prefix to put in front of its tool names. This is the pattern a platform team follows for every external system they want agents to act on — wrap the system's API in well-named MCP tools, federate them through the gateway, and every MCP client in the organization gains the capability at once.
+Both integration servers are running, but no agent can reach them yet. Federate them through the gateway, and OpenShift Lightspeed gains the capability at once.
 
-Expose the storage integration first:
+Register the storage integration first:
 
 [source,bash,role="execute"]
 ----
@@ -258,24 +266,16 @@ spec:
 EOF
 ----
 
-Wait for the gateway to pick both up:
-
-[source,bash,role="execute"]
-----
-oc wait --for=condition=Ready mcpsr/storage-mcp-server -n mcp-servers --timeout=300s
-oc wait --for=condition=Ready mcpsr/ticketing-mcp-server -n mcp-servers --timeout=300s
-----
-
-In the web console, open *MCP management* -> *Overview*. Both servers are now listed alongside the OpenShift MCP server. The gateway's combined catalog spans three prefixes: `openshift_` for the cluster, `storage_` for the array, and `tickets_` for the incident platform — one URL, three systems, two of them invisible to the cluster.
+In the web console, open *MCP management* -> *Overview*. Both servers are now listed too. The gateway's combined catalog now includes `storage_` for the array and `tickets_` for the incident platform. One URL, three systems, two of them invisible to the cluster until now.
 
 [#author-the-skill]
 == 4. Author the troubleshooting skills
 
-Skills use the open skill format (a `SKILL.md` with a name, a description, and the knowledge itself) that several agent ecosystems share. For OpenShift Lightspeed autonomous agents, a skill is an OCI image, and the `AgenticRun` references it by image and path. The https://github.com/openshift/agentic-skills[openshift/agentic-skills] repository is the reference for the layout.
+Skills use the open skill format (a `SKILL.md` with a name, a description, and the knowledge itself) that several agent ecosystems share. For OpenShift Lightspeed autonomous agents, a skill is an OCI image, and the `AgenticRun` references it by image and path.
 
-This scenario needs two runbooks, one per boundary. *vm-troubleshoot* owns the cluster side: where to look, in which order, and the common root causes — and it ends where the cluster's knowledge ends, with an instruction to escalate. *storage-escalation* picks up from there: the procedure for diagnosing the array through the `storage_` tools, and the rules for fixing it.
+This scenario needs two runbooks, one per boundary. The *vm-troubleshoot* skill owns the cluster side: where to look, in which order, and the common root causes. It ends where the cluster's knowledge ends, with an instruction to escalate. Then, *storage-escalation* picks up from there: the procedure for diagnosing the array through the storage MCP tools, and the rules for fixing it.
 
-Create both skills in one image:
+Create both skills. Start with `vm-troubleshoot`:
 
 [source,bash,role="execute"]
 ----
@@ -340,6 +340,13 @@ cause, then propose the smallest safe remediation.
 - After remediation, confirm the VMI reaches Running phase and the VM
   reports ready.
 EOF
+----
+
+Now create the `storage-escalation` skill:
+
+[source,bash,role="execute"]
+----
+cd ~/vm-troubleshoot-skill
 
 cat > skills/storage-escalation/SKILL.md <<'EOF'
 ---
@@ -392,32 +399,35 @@ CSI driver retries provisioning automatically — do not recreate PVCs.
 - Document the root cause, the added capacity, and the outcome in a
   ticket.
 EOF
+----
+
+Package both skills into a single image and build it:
+
+[source,bash,role="execute"]
+----
+cd ~/vm-troubleshoot-skill
 
 cat > Containerfile <<'EOF'
 FROM registry.access.redhat.com/ubi9/ubi-micro:9.5
 COPY skills/ /skills/
 EOF
+podman build -t vm-troubleshoot-skill:latest .
 ----
 
-Build the image and push it to the cluster's internal registry — the setup script already exposed the registry and granted the sandbox pods pull access, so only the build and push remain:
+Finally, push it to the cluster's internal registry:
 
 [source,bash,role="execute"]
 ----
-cd ~/vm-troubleshoot-skill
-podman build -t vm-troubleshoot-skill:latest .
 REGISTRY=$(oc get route default-route -n openshift-image-registry -o jsonpath='{.spec.host}')
 TOKEN=$(oc create token builder -n lightspeed-demo --duration=8h)
+
 podman login -u builder -p $TOKEN $REGISTRY
 podman tag vm-troubleshoot-skill:latest $REGISTRY/lightspeed-demo/vm-troubleshoot-skill:latest
 podman push $REGISTRY/lightspeed-demo/vm-troubleshoot-skill:latest
 ----
 
-Inside the cluster, the image is known by its internal name, which is what the AgenticRun will reference in section 5.
-
-[#run-it-manually]
-== 5. Run it manually with the full toolbox
-
-Drive the scenario once by hand so you can watch every moving part.
+[#fix-the-failing-vm]
+== 5. Fix the failing VM
 
 First, a small RBAC preparation. Each step of a run executes in a sandbox pod with its own service account, created in the `openshift-lightspeed` namespace. Grant those service accounts edit access to the demo namespace, so the analysis can read the VM and the execution can act on it:
 
@@ -426,11 +436,9 @@ First, a small RBAC preparation. Each step of a run executes in a sandbox pod wi
 oc adm policy add-role-to-group edit system:serviceaccounts:openshift-lightspeed -n lightspeed-demo
 ----
 
-NOTE: There is currently a gap when combining AgenticRuns with an *authenticated* gateway, as configured in xref:module-13.adoc[Authentication and Authorization]. An authenticated gateway requires the caller's OpenShift token on every tool call, but the moment the run presents its service-account token, the sandbox drops every federated tool — the broker cannot forward the per-tool RBAC declarations the sandbox demands for token-authenticated servers. Until the gateway forwards tool RBAC metadata, run this module with the gateway accepting every caller, as deployed in module 12.
+NOTE: There is currently a gap when combining AgenticRuns with an *authenticated* gateway. An authenticated gateway requires the caller's OpenShift token on every tool call, but the moment the run presents its service-account token, the sandbox drops every federated tool — the broker cannot forward the per-tool RBAC declarations the sandbox demands for token-authenticated servers. Until the gateway forwards tool RBAC metadata, run this module with the gateway accepting every caller.
 
-TIP: If the agent ever seems to ignore the MCP tools, check the sandbox logs for lines like `Filtered MCP tool ... reason=missing_rbac_metadata` — that is the signature of a run whose MCP server entry carries a service-account-token header.
-
-Now the run itself. Everything this module built comes together in `spec.tools`: the skill image from section 4, and a single MCP server entry pointing at the gateway's broker. Note what the entry does _not_ have: an `Authorization` header. The sandbox treats MCP servers it authenticates with its own service-account token specially — it admits only tools that declare the Kubernetes RBAC they require, and the gateway's federated catalog cannot carry those declarations through the broker. Connected as an ordinary MCP client instead, the run receives the gateway's full tool catalog:
+Now the Agentic Run itself. Everything this module built comes together here: the skill image and the respective paths, and a single MCP server entry pointing at the gateway's broker. Note what the entry does _not_ have: an `Authorization` header. The sandbox treats MCP servers it authenticates with its own service-account token specially — it admits only tools that declare the Kubernetes RBAC they require, and the gateway's federated catalog cannot carry those declarations through the broker. Connected as an ordinary MCP client instead, the run receives the gateway's full tool catalog:
 
 [source,bash,role="execute"]
 ----
@@ -476,53 +484,41 @@ spec:
 EOF
 ----
 
-In the web console, go to *Agentic Runs* -> *Agentic Runs* and open the `vm-broken-troubleshoot` run. As in module 09, Analysis and Execution require your approval.
+In the web console, go to *Agentic Runs* -> *Agentic Runs* and open the `vm-broken-troubleshoot` run. Analysis and Execution require your approval.
 
-Click *Approve Analysis* twice, then open *View Analysis logs* and watch the agent work. Three things are new compared to module 09:
+image::vm-broken-troubleshoot.png[Agentic Run vm-broken-troubleshoot view, align="center", link=self, window=blank]
 
-* the sandbox mounts both skills, and the agent works through the runbook's investigation procedure;
-* the `openshift_` tools inspect the VM, its instance, its volumes, and events — and run out of cluster-side evidence exactly where the runbook said they would;
-* the agent crosses the cluster boundary: `storage_get_pool` and `storage_list_events` read the array's state through the gateway, and the analysis converges on the root cause — pool `gold-01` on array `cab-7` has no free capacity left.
+Click *Approve Analysis* twice, then open *View Analysis logs* and watch the agent work. Three things worth mentioning:
 
-image::agentic-run.png[Agentic run view, align="center", link=self, window=blank]
+* The sandbox mounts both skills, and the agent works through the runbook's investigation procedure.
+* The `openshift_` tools inspect the VM, its instance, its volumes, and events.
+* The agent crosses the cluster boundary: `storage_get_pool` and `storage_list_events` read the array's state through the gateway.
 
-Once analysis completes, review the remediation plan — expanding the pool — and click *Execute remediation* twice. Follow along in *View Execution logs*: the agent calls `storage_add_capacity`, then waits while the CSI driver's next polling cycle provisions the volume and the claim binds. Once the VM is running, it calls `tickets_create` to record the incident.
+Once analysis completes, review the remediation plans. Select the one that suggest *Add capacity to SAN pool*, and click *Execute remediation* twice. 
 
-image::ols-execution-logs.png[Execution logs of an AgenticRun, align="center", link=self, window=blank]
+image::vm-broken-troubleshoot-execute.png[Agentic Run remediation plans, align="center", link=self, window=blank]
+
+Follow along in *View Execution logs*: the agent calls `storage_add_capacity`, then waits while the CSI driver's next polling cycle provisions the volume and the claim binds. Once the VM is running, it calls `tickets_create` to record the incident.
 
 Verification runs automatically. When the run reaches *Completed*, confirm the outcome from the bastion:
 
 [source,bash,role="execute"]
 ----
 oc get vm vm-broken -n lightspeed-demo
-oc get pvc vm-broken-rootdisk -n lightspeed-demo
-oc exec deploy/san-array-api -n mcp-servers -- python3 -c \
-  'import requests; print(requests.get("http://localhost:8080/pools/gold-01",
-  headers={"X-API-Key": "storage-demo-key"}).text)'
-oc exec deploy/incident-api -n mcp-servers -- python3 -c \
-  'import requests; print(requests.get("http://localhost:8080/tickets",
-  headers={"X-API-Key": "incident-demo-key"}).text)'
 ----
 
-The VM reports `Running`, the claim is `Bound`, the pool on the array has free capacity again:
+The VM reports `Running`, meaning the claim is bound and the pool on the array has free capacity again.
 
-----
-{"name":"gold-01","array":"cab-7","total_tb":11.0,"used_tb":10.0,"free_tb":1.0,"status":"healthy"}
-----
+Again, check both dashboards for our external systems:
 
-And the ticket the agent opened is in the incident system:
+* https://storage-dashboard-mcp-servers.{openshift_cluster_ingress_domain}[window=blank]
+* https://incident-dashboard-mcp-servers.{openshift_cluster_ingress_domain}[window=blank]
 
-----
-[{"number":1,"summary":"vm-broken (lightspeed-demo) could not start: SAN pool gold-01 on array cab-7 was full","description":"Root cause: pool gold-01 on array cab-7 reached 100% capacity (10.0/10.0 TiB) on 2026-12-10, so PVC vm-broken-rootdisk (san-gold, 10Gi) failed with ProvisioningFailed and the VM stayed Pending/ErrorUnschedulable. Fix: added 1 TiB to gold-01 via storage_add_capacity. The CSI driver retried, the PVC bound and the VM reached Running. Follow-up: add capacity monitoring/alerting for gold-01.","severity":"high","status":"open"}]
-----
+Verify the array has free capacity and the incident was registered:
 
-NOTE: The ticket's wording, severity, and the exact amount of capacity added are the agent's choice — expect your run to phrase them slightly differently, and occasionally to add observations of its own (one run even noted the unrelated `rhel9-demo` image pull failure in the ticket).
+image::storage-dashboard-updated.png[Storage dashboard shows free space in the pool, align="center", link=self, window=blank]
 
-You can also watch the ticket land in the incident platform's own interface. In the web console, click the *Applications* menu — the grid icon in the top-right corner — and open *Incident management* under the *OpenShift Lightspeed Demo* section. The dashboard lists every ticket in the platform and refreshes every few seconds. Re-run the last step of the module and keep the dashboard open: the moment the agent calls `tickets_create`, its ticket appears on screen — a write to an external system, visible in that system's UI. The *Storage arrays* dashboard tells the same story from the other side: the moment the agent calls `storage_add_capacity`, pool `gold-01` gains free space and its capacity bar turns from red to green.
-
-TIP: If the run completes without a ticket, check the *Execution logs* for a `tickets_create` call or an MCP error, and confirm the registrations are healthy with `oc get mcpsr -n mcp-servers` — the run continues even when an individual tool call fails.
-
-NOTE: Skills are used during the Analysis step only — they guide the investigation, not the execution. MCP servers, in contrast, are available in every step.
+image::ticketing-dashboard-updated.png[Ticketing dashboard shows one ticket registered, align="center", link=self, window=blank]
 
 [#whats-next]
 == 6. What's next?
@@ -530,11 +526,5 @@ NOTE: Skills are used during the Analysis step only — they guide the investiga
 You have combined the three extension points of OpenShift Lightspeed autonomous agents into one workflow:
 
 * **Skills** gave the agent knowledge it did not have — two organization-specific runbooks, mounted into the analysis sandbox from an OCI image you built: one for the cluster side of the problem, one for the escalation beyond it.
-* **MCP servers through the gateway** gave the agent reach it did not have — the cluster (`openshift_`), the SAN array (`storage_`), and the incident platform (`tickets_`), federated behind one URL and governed by everything you build in the gateway appendices. The fix itself lived outside the cluster: no amount of cluster access could have resolved it.
+* **MCP servers through the gateway** gave the agent reach it did not have — the cluster (`openshift_`), the SAN array (`storage_`), and the incident platform (`tickets_`), federated behind one URL and governed by everything you build in the gateway appendices. The fix itself lived outside the cluster.
 * **The `AgenticRun` custom resource** tied it together: two skills, one gateway URL, and an agent that crossed two system boundaries without anyone opening a terminal.
-
-The alert-driven loop from xref:module-09.adoc[module 09] applies here too, with one caveat: its Alerts Adapter attaches skills, but not MCP servers, so an alert-triggered run could investigate this failure but not fix the array. Any automation that creates `AgenticRun` resources directly — a script, a controller, or the `oc agentic` CLI — can attach the same toolbox you just used.
-
-TIP: The `oc agentic run create` CLI plugin offers the same from the terminal: `oc agentic run create --request "..." --agent default` creates a run, and `oc agentic run watch` streams it to completion.
-
-For how the same gateway governs who may call which tool, inspects the content of every call, and records everything for audit, see the xref:module-13.adoc[Authentication and Authorization], xref:module-14.adoc[Gateway Guardrails], and xref:module-15.adoc[Audit Logs and Traceability] appendices. The xref:module-17.adoc[multicluster appendix] takes the agentic model across clusters, or head back to the xref:module-11.adoc[key takeaways] to wrap up the lab.
