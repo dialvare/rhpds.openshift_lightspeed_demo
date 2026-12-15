@@ -505,14 +505,16 @@ oc exec deploy/incident-api -n mcp-servers -- python3 -c \
 The VM reports `Running`, the claim is `Bound`, the pool on the array has free capacity again:
 
 ----
-{"name":"gold-01","array":"cab-7","total_tb":12.0,"used_tb":10.0,"free_tb":2.0,"status":"healthy"}
+{"name":"gold-01","array":"cab-7","total_tb":11.0,"used_tb":10.0,"free_tb":1.0,"status":"healthy"}
 ----
 
 And the ticket the agent opened is in the incident system:
 
 ----
-[{"number":1,"summary":"vm-broken not running: root disk unbound (SAN array cab-7 pool gold-01 out of capacity)","description":"Added 2 TiB to pool gold-01 through the storage platform; the CSI driver provisioned the volume and the VM is running again.","severity":"warning","status":"open"}]
+[{"number":1,"summary":"vm-broken (lightspeed-demo) could not start: SAN pool gold-01 on array cab-7 was full","description":"Root cause: pool gold-01 on array cab-7 reached 100% capacity (10.0/10.0 TiB) on 2026-12-10, so PVC vm-broken-rootdisk (san-gold, 10Gi) failed with ProvisioningFailed and the VM stayed Pending/ErrorUnschedulable. Fix: added 1 TiB to gold-01 via storage_add_capacity. The CSI driver retried, the PVC bound and the VM reached Running. Follow-up: add capacity monitoring/alerting for gold-01.","severity":"high","status":"open"}]
 ----
+
+NOTE: The ticket's wording, severity, and the exact amount of capacity added are the agent's choice — expect your run to phrase them slightly differently, and occasionally to add observations of its own (one run even noted the unrelated `rhel9-demo` image pull failure in the ticket).
 
 TIP: If the run completes without a ticket, check the *Execution logs* for a `tickets_create` call or an MCP error, and confirm the registrations are healthy with `oc get mcpsr -n mcp-servers` — the run continues even when an individual tool call fails.
 
