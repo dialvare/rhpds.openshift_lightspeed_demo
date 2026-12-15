@@ -30,7 +30,7 @@ echo "-- Waiting for the registered MCP servers to report Ready"
 oc wait --for=condition=Ready mcpsr --all -n mcp-servers --timeout=300s
 
 echo "-- Restarting the gateway so it serves the full catalog again"
-GATEWAY_DEPLOYMENTS=$(oc get deployments -n mcp-system -o name | grep '^deployment/mcp-gateway' || true)
+GATEWAY_DEPLOYMENTS=$(oc get deployments -n mcp-system -o name | grep -E '^deployment(\.apps)?/mcp-gateway' || true)
 if [ -z "$GATEWAY_DEPLOYMENTS" ]; then
     echo "ERROR: no mcp-gateway deployment found in mcp-system. Complete module 12 first." >&2
     exit 1
