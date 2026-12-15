@@ -21,8 +21,6 @@ Diagnosing and fixing it takes two runbooks and three toolsets working together:
 
 The storage array, its CSI driver, the incident ticketing platform, and both integration servers are pre-existing components of this lab: one script installs all of them in the next section. What is yours is the work a platform team would do around them: federate the MCP servers through the gateway, author the skills, and drive the run.
 
-NOTE: The sandbox connects to the gateway without credentials, so an authenticated gateway drops every federated tool from the run. And the guardrails sit in the tool-call path and fail closed: if the guardrails service cannot reach its judge model, every tool call returns `guardrails_check_unavailable` and the analysis fails. Delete the `AuthPolicy` and `RateLimitPolicy` resources in `mcp-system`, delete the `NemoGuardrails` custom resource, the `mcp-gateway-guardrails` secret, and the `mcp.kuadrant.io/guardrails-ref` annotation on the `MCPGatewayExtension`, and restart the `mcp-gateway` deployment in `mcp-system`.
-
 [#set-up-the-infrastructure]
 == 1. Set up the infrastructure
 
@@ -167,7 +165,16 @@ Events:
 
 Both integration servers are running, but no agent can reach them yet. Federate them through the gateway, and OpenShift Lightspeed gains the capability at once.
 
-Register the storage integration first:
+IMPORTANT: AgenticRuns cannot work through an authenticated gateway. When the sandbox connects with its service-account token, it accepts only tools that declare which Kubernetes RBAC permissions they use, so it can check them against the token. The gateway's broker cannot attach those declarations to the federated tools it serves, so the sandbox rejects them all. Run this module with the gateway accepting every caller.
+
+Restore the gateway with no guardrails and no authentication policies, so the run can call the MCP tools without an authentication token:
+
+[source,bash,role="execute"]
+----
+./setup/module-16/reset-gateway.sh
+----
+
+Now, register the storage integration:
 
 [source,bash,role="execute"]
 ----
@@ -436,9 +443,7 @@ First, a small RBAC preparation. Each step of a run executes in a sandbox pod wi
 oc adm policy add-role-to-group edit system:serviceaccounts:openshift-lightspeed -n lightspeed-demo
 ----
 
-NOTE: There is currently a gap when combining AgenticRuns with an *authenticated* gateway. An authenticated gateway requires the caller's OpenShift token on every tool call, but the moment the run presents its service-account token, the sandbox drops every federated tool — the broker cannot forward the per-tool RBAC declarations the sandbox demands for token-authenticated servers. Until the gateway forwards tool RBAC metadata, run this module with the gateway accepting every caller.
-
-Now the Agentic Run itself. Everything this module built comes together here: the skill image and the respective paths, and a single MCP server entry pointing at the gateway's broker. Note what the entry does _not_ have: an `Authorization` header. The sandbox treats MCP servers it authenticates with its own service-account token specially — it admits only tools that declare the Kubernetes RBAC they require, and the gateway's federated catalog cannot carry those declarations through the broker. Connected as an ordinary MCP client instead, the run receives the gateway's full tool catalog:
+Now the Agentic Run itself. Everything this module built comes together here: the skill image and the respective paths, and a single MCP server entry pointing at the gateway's broker. The entry has no _Authorization_ header: without one, the sandbox connects as an ordinary client and receives the gateway's full tool catalog. With one, it would drop every federated tool:
 
 [source,bash,role="execute"]
 ----
