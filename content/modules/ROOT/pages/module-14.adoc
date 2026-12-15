@@ -118,6 +118,8 @@ A quick look at what each rail checks. The two self-check rails are evaluated by
 
 NOTE: The `lowest_temperature: null` line is required for the judge model. NeMo sends a temperature parameter (its `lowest_temperature` setting, `0.001` by default) on every self-check call, but the Bedrock-hosted `claude-sonnet-5-5-a46b` rejects the parameter outright: `temperature is deprecated for this model`. With the setting left at its default, every judge call fails, and because the gateway is configured to fail closed, every tool call through the gateway then returns `503` with `guardrails_check_unavailable` instead of a result. Setting it to `null` drops the parameter from the request, and the judge calls succeed.
 
+NOTE: With the guardrails enabled, plan on completing the xref:module-16.adoc[agentic runs module] first, or unwiring the guardrails before running it. The judge adds roughly five seconds to every tool call, the guardrails server processes its checks one at a time, and the gateway gives up on a guardrails check after a few seconds and fails closed — an autonomous agent issuing several tool calls in parallel gets `503` responses across the board. The chat-driven tool calls this module tests go one at a time, so they are unaffected.
+
 Now let the TrustyAI operator deploy the server. The `NemoGuardrails` custom resource references the ConfigMap, passes the API key and tells the operator which gateway to integrate with. The operator creates the deployment, the Service, and a route.
 
 [source,bash,role="execute"]
