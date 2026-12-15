@@ -84,6 +84,23 @@ for deployment in san-array-api storage-mcp-server csi-sim incident-api ticketin
         -n mcp-servers --timeout=300s
 done
 
+echo "-- Linking the incident dashboard into the web console"
+DASHBOARD_URL="https://$(oc get route incident-dashboard -n mcp-servers \
+    -o jsonpath='{.spec.host}')"
+oc apply -f - <<EOF
+apiVersion: console.openshift.io/v1
+kind: ConsoleLink
+metadata:
+  name: incident-dashboard
+spec:
+  href: ${DASHBOARD_URL}
+  location: ApplicationMenu
+  applicationMenu:
+    section: OpenShift Lightspeed Demo
+    name: Incident management
+  text: Incident management
+EOF
+
 cat <<'EOF'
 
 Setup complete. Created:
@@ -92,7 +109,9 @@ Setup complete. Created:
     - san-array-api         management API of the simulated SAN array cab-7
     - storage-mcp-server    MCP integration server for the array (not yet federated)
     - csi-sim               the array vendor's CSI driver stand-in
-    - incident-api          stand-in incident management platform
+    - incident-api          stand-in incident management platform, with a
+                            dashboard exposed at its route and linked into
+                            the web console's Applications menu
     - ticketing-mcp-server  MCP integration server for tickets (not yet federated)
   lightspeed-demo namespace:
     - the san-gold StorageClass (backed by array cab-7, pool gold-01)
