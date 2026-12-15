@@ -40,20 +40,37 @@ EOF
 echo "-- Exposing the internal image registry"
 oc patch configs.imageregistry.operator.openshift.io cluster \
     --type merge -p '{"spec":{"defaultRoute":true}}' > /dev/null
+until oc get route default-route -n openshift-image-registry >/dev/null 2>&1; do
+    echo "   waiting for the default route to be created..."
+    sleep 5
+done
+oc rollout status deployment/image-registry \
+    -n openshift-image-registry --timeout=180s
 REGISTRY=$(oc get route default-route -n openshift-image-registry \
     -o jsonpath='{.spec.host}')
-oc wait --for=condition=Available deployment/image-registry \
-    -n openshift-image-registry --timeout=180s
 TOKEN=$(oc create token builder -n lightspeed-demo --duration=8h)
 podman login -u builder -p "$TOKEN" "$REGISTRY" > /dev/null
+
+push_with_retries() {
+    local image="$1" attempt
+    for attempt in 1 2 3; do
+        if podman push "$image"; then
+            return 0
+        fi
+        echo "   push of $image failed (attempt $attempt/3), retrying in 15s..."
+        sleep 15
+    done
+    echo "ERROR: could not push $image after 3 attempts." >&2
+    return 1
+}
 
 echo "-- Building and pushing the container images"
 podman build -t storage-mcp-server:latest "$SCRIPT_DIR/src/storage-mcp"
 podman build -t ticketing-mcp-server:latest "$SCRIPT_DIR/src/ticketing-mcp"
 podman tag storage-mcp-server:latest "$REGISTRY/lightspeed-demo/storage-mcp-server:latest"
 podman tag ticketing-mcp-server:latest "$REGISTRY/lightspeed-demo/ticketing-mcp-server:latest"
-podman push "$REGISTRY/lightspeed-demo/storage-mcp-server:latest"
-podman push "$REGISTRY/lightspeed-demo/ticketing-mcp-server:latest"
+push_with_retries "$REGISTRY/lightspeed-demo/storage-mcp-server:latest"
+push_with_retries "$REGISTRY/lightspeed-demo/ticketing-mcp-server:latest"
 
 echo "-- Deploying the simulated infrastructure"
 oc apply -f "$SCRIPT_DIR/manifests/infrastructure.yaml"
