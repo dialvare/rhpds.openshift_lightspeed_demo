@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 import time
 from datetime import datetime, timezone
 
@@ -12,6 +14,7 @@ STORAGE_CLASS = os.environ.get("STORAGE_CLASS", "san-gold")
 POOL = os.environ.get("POOL", "gold-01")
 ARRAY = os.environ.get("ARRAY", "cab-7")
 NODE_NAME = os.environ["NODE_NAME"]
+HOST_PATH_ROOT = os.environ.get("HOST_PATH_ROOT", "/var/lib/san-sim")
 STORAGE_API = os.environ.get(
     "STORAGE_API", "http://san-array-api.mcp-servers.svc.cluster.local:8080")
 STORAGE_API_KEY = os.environ["STORAGE_API_KEY"]
@@ -55,7 +58,8 @@ def pending_pvcs():
     ]
 
 
-def ensure_event(pvc_name, reason, message):
+def ensure_event(pvc, reason, message):
+    pvc_name = pvc["metadata"]["name"]
     event_name = f"{pvc_name}.san-{reason.lower()}"
     body = {
         "apiVersion": "v1",
@@ -66,6 +70,7 @@ def ensure_event(pvc_name, reason, message):
             "name": pvc_name,
             "namespace": NAMESPACE,
             "apiVersion": "v1",
+            "uid": pvc["metadata"]["uid"],
         },
         "reason": reason,
         "type": "Warning" if reason == "ProvisioningFailed" else "Normal",
@@ -84,13 +89,47 @@ def ensure_event(pvc_name, reason, message):
             f"{KUBE}/api/v1/namespaces/{NAMESPACE}/events/{event_name}",
             headers=kube_headers(), verify=CA_PATH, timeout=10,
         )
-        count = existing.json().get("count", 1) + 1
-        requests.patch(
-            f"{KUBE}/api/v1/namespaces/{NAMESPACE}/events/{event_name}",
-            headers={**kube_headers(), "Content-Type": "application/merge-patch"},
-            json={"count": count, "lastTimestamp": now(), "message": message},
-            verify=CA_PATH, timeout=10,
-        )
+        existing.raise_for_status()
+        if existing.json()["involvedObject"].get("uid") != pvc["metadata"]["uid"]:
+            # A PVC with the same name was deleted and recreated: the stale
+            # event still points at the old object, so replace it.
+            stale = requests.delete(
+                f"{KUBE}/api/v1/namespaces/{NAMESPACE}/events/{event_name}",
+                headers=kube_headers(), verify=CA_PATH, timeout=10,
+            )
+            stale.raise_for_status()
+            response = requests.post(
+                f"{KUBE}/api/v1/namespaces/{NAMESPACE}/events",
+                headers=kube_headers(), json=body, verify=CA_PATH, timeout=10,
+            )
+            if response.status_code not in (200, 201):
+                print(f"event creation failed: {response.status_code} "
+                      f"{response.text}", flush=True)
+        else:
+            count = existing.json().get("count", 1) + 1
+            patched = requests.patch(
+                f"{KUBE}/api/v1/namespaces/{NAMESPACE}/events/{event_name}",
+                headers={**kube_headers(),
+                         "Content-Type": "application/merge-patch+json"},
+                json={"count": count, "lastTimestamp": now(), "message": message},
+                verify=CA_PATH, timeout=10,
+            )
+            patched.raise_for_status()
+    elif response.status_code not in (200, 201):
+        print(f"event creation failed: {response.status_code} {response.text}",
+              flush=True)
+
+
+def prepare_host_dir(pvc_name):
+    # The virt-launcher pod is SELinux-confined and kubelet never relabels
+    # hostPath-backed volumes, so the driver labels the directory itself.
+    # Without this, qemu cannot open the disk image it creates in the volume.
+    path = f"{HOST_PATH_ROOT}/{pvc_name}"
+    os.makedirs(path, exist_ok=True)
+    subprocess.run(
+        ["chcon", "-R", "system_u:object_r:container_file_t:s0", path],
+        check=True, timeout=30,
+    )
 
 
 def create_pv(pvc):
@@ -101,7 +140,32 @@ def create_pv(pvc):
         headers=kube_headers(), verify=CA_PATH, timeout=10,
     )
     if response.status_code == 200:
-        return
+        pv = response.json()
+        if (pv.get("spec", {}).get("claimRef", {}).get("uid")
+                == pvc["metadata"]["uid"]
+                and pv.get("status", {}).get("phase") == "Bound"):
+            return
+        # A stale volume from a previous claim of the same name: the built-in
+        # hostPath reclaim deleter cannot remove our paths, so it lingers in
+        # Released/Failed state. A real CSI driver owns volume deletion —
+        # delete the object and the backing directory, then provision fresh.
+        stale = requests.delete(
+            f"{KUBE}/api/v1/persistentvolumes/{pv_name}",
+            headers=kube_headers(), verify=CA_PATH, timeout=10,
+        )
+        stale.raise_for_status()
+        shutil.rmtree(f"{HOST_PATH_ROOT}/{pvc_name}", ignore_errors=True)
+        for _ in range(30):
+            check = requests.get(
+                f"{KUBE}/api/v1/persistentvolumes/{pv_name}",
+                headers=kube_headers(), verify=CA_PATH, timeout=10,
+            )
+            if check.status_code == 404:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError(f"stale PV {pv_name} was not deleted in time")
+    prepare_host_dir(pvc_name)
     pv = {
         "apiVersion": "v1",
         "kind": "PersistentVolume",
@@ -136,7 +200,7 @@ def create_pv(pvc):
         print(f"PV creation failed: {response.status_code} {response.text}", flush=True)
         return
     ensure_event(
-        pvc_name, "ProvisioningSucceeded",
+        pvc, "ProvisioningSucceeded",
         f"Volume {pv_name} provisioned from pool {POOL} on array {ARRAY}.",
     )
 
@@ -149,7 +213,7 @@ def reconcile():
             create_pv(pvc)
         else:
             ensure_event(
-                pvc_name, "ProvisioningFailed",
+                pvc, "ProvisioningFailed",
                 f'failed to provision volume with StorageClass "{STORAGE_CLASS}": '
                 f"rpc error: array {ARRAY} pool {POOL}: insufficient free capacity "
                 f"({pool['used_tb']} TiB used of {pool['total_tb']} TiB)",

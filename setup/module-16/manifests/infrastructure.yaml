@@ -54,7 +54,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["persistentvolumes"]
-    verbs: ["get", "list", "create"]
+    verbs: ["get", "list", "create", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -80,7 +80,7 @@ rules:
     verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["events"]
-    verbs: ["get", "create", "patch"]
+    verbs: ["get", "create", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -240,6 +240,10 @@ spec:
         - name: driver
           image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/storage-mcp-server:latest
           command: ["python3", "/app/csi-sim.py"]
+          # Privileged, like a real CSI node driver: it creates and
+          # SELinux-labels the directories it provisions volumes from.
+          securityContext:
+            privileged: true
           env:
             - name: STORAGE_API
               value: http://san-array-api.mcp-servers.svc.cluster.local:8080
@@ -256,6 +260,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+          volumeMounts:
+            - name: san-sim-root
+              mountPath: /var/lib/san-sim
+      volumes:
+        - name: san-sim-root
+          hostPath:
+            path: /var/lib/san-sim
+            type: DirectoryOrCreate
 ---
 apiVersion: apps/v1
 kind: Deployment

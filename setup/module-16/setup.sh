@@ -74,6 +74,9 @@ push_with_retries "$REGISTRY/lightspeed-demo/ticketing-mcp-server:latest"
 
 echo "-- Deploying the simulated infrastructure"
 oc apply -f "$SCRIPT_DIR/manifests/infrastructure.yaml"
+# The CSI driver stand-in runs privileged (it SELinux-labels the directories
+# it provisions volumes from), so its service account needs the privileged SCC.
+oc adm policy add-scc-to-user privileged -z san-csi-sim -n mcp-servers 2>/dev/null || true
 
 echo "-- Waiting for the deployments to become ready"
 for deployment in san-array-api storage-mcp-server csi-sim incident-api ticketing-mcp-server; do
