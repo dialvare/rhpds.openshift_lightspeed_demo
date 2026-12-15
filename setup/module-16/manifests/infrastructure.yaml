@@ -1,0 +1,352 @@
+# Infrastructure for the module-16 appendix: a simulated SAN storage array
+# (its management API, a stand-in CSI driver, and an MCP integration server)
+# plus a stand-in incident management platform and its MCP integration server.
+# Applied by setup/module-16/setup.sh.
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lightspeed-demo
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp-servers
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: storage-api-key
+  namespace: mcp-servers
+stringData:
+  api-key: storage-demo-key
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: incident-api-key
+  namespace: mcp-servers
+stringData:
+  api-key: incident-demo-key
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: san-gold
+provisioner: san.example.com/csi
+parameters:
+  array: cab-7
+  pool: gold-01
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: san-csi-sim
+  namespace: mcp-servers
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: san-csi-sim
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: san-csi-sim
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: san-csi-sim
+subjects:
+  - kind: ServiceAccount
+    name: san-csi-sim
+    namespace: mcp-servers
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: san-csi-sim
+  namespace: lightspeed-demo
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: san-csi-sim
+  namespace: lightspeed-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: san-csi-sim
+subjects:
+  - kind: ServiceAccount
+    name: san-csi-sim
+    namespace: mcp-servers
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: image-pullers-mcp-servers
+  namespace: lightspeed-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+  - kind: Group
+    name: system:serviceaccounts:mcp-servers
+    apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: image-pullers-openshift-lightspeed
+  namespace: lightspeed-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+  - kind: Group
+    name: system:serviceaccounts:openshift-lightspeed
+    apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: san-array-api
+  namespace: mcp-servers
+  labels:
+    app: san-array-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: san-array-api
+  template:
+    metadata:
+      labels:
+        app: san-array-api
+    spec:
+      containers:
+        - name: api
+          image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/storage-mcp-server:latest
+          command: ["uvicorn", "san-array-api:app", "--host", "0.0.0.0", "--port", "8080"]
+          workingDir: /app
+          env:
+            - name: STORAGE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: storage-api-key
+                  key: api-key
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: san-array-api
+  namespace: mcp-servers
+  labels:
+    app: san-array-api
+spec:
+  selector:
+    app: san-array-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storage-mcp-server
+  namespace: mcp-servers
+  labels:
+    app: storage-mcp-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: storage-mcp-server
+  template:
+    metadata:
+      labels:
+        app: storage-mcp-server
+    spec:
+      containers:
+        - name: server
+          image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/storage-mcp-server:latest
+          env:
+            - name: STORAGE_API
+              value: http://san-array-api.mcp-servers.svc.cluster.local:8080
+            - name: STORAGE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: storage-api-key
+                  key: api-key
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: storage-mcp-server
+  namespace: mcp-servers
+  labels:
+    app: storage-mcp-server
+spec:
+  selector:
+    app: storage-mcp-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: csi-sim
+  namespace: mcp-servers
+  labels:
+    app: csi-sim
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: csi-sim
+  template:
+    metadata:
+      labels:
+        app: csi-sim
+    spec:
+      serviceAccountName: san-csi-sim
+      containers:
+        - name: driver
+          image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/storage-mcp-server:latest
+          command: ["python3", "/app/csi-sim.py"]
+          env:
+            - name: STORAGE_API
+              value: http://san-array-api.mcp-servers.svc.cluster.local:8080
+            - name: STORAGE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: storage-api-key
+                  key: api-key
+            - name: NAMESPACE
+              value: lightspeed-demo
+            - name: STORAGE_CLASS
+              value: san-gold
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-api
+  namespace: mcp-servers
+  labels:
+    app: incident-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: incident-api
+  template:
+    metadata:
+      labels:
+        app: incident-api
+    spec:
+      containers:
+        - name: api
+          image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/ticketing-mcp-server:latest
+          command: ["uvicorn", "incident-api:app", "--host", "0.0.0.0", "--port", "8080"]
+          workingDir: /app
+          env:
+            - name: INCIDENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: incident-api-key
+                  key: api-key
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incident-api
+  namespace: mcp-servers
+  labels:
+    app: incident-api
+spec:
+  selector:
+    app: incident-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ticketing-mcp-server
+  namespace: mcp-servers
+  labels:
+    app: ticketing-mcp-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ticketing-mcp-server
+  template:
+    metadata:
+      labels:
+        app: ticketing-mcp-server
+    spec:
+      containers:
+        - name: server
+          image: image-registry.openshift-image-registry.svc:5000/lightspeed-demo/ticketing-mcp-server:latest
+          env:
+            - name: INCIDENT_API_URL
+              value: http://incident-api.mcp-servers.svc.cluster.local:8080
+            - name: INCIDENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: incident-api-key
+                  key: api-key
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticketing-mcp-server
+  namespace: mcp-servers
+  labels:
+    app: ticketing-mcp-server
+spec:
+  selector:
+    app: ticketing-mcp-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP

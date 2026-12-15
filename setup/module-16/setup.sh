@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Deploys the simulated infrastructure for the module-16 appendix:
+#   - a SAN storage array (management API, stand-in CSI driver, MCP server)
+#   - an incident management platform (API + MCP server)
+#   - the san-gold StorageClass and the RBAC the lab needs
+# Images are built on the bastion and pushed to the cluster's internal registry.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "== Module 16 setup: simulated storage array and incident platform =="
+
+if ! command -v oc >/dev/null 2>&1; then
+    echo "ERROR: the oc CLI is required but not installed." >&2
+    exit 1
+fi
+if ! oc whoami >/dev/null 2>&1; then
+    echo "ERROR: not logged in to the cluster. Run 'oc login' first." >&2
+    exit 1
+fi
+
+if ! command -v podman >/dev/null 2>&1; then
+    echo "-- Installing podman"
+    sudo dnf install -y podman
+fi
+
+echo "-- Creating the lab namespaces"
+oc apply -f - <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lightspeed-demo
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp-servers
+EOF
+
+echo "-- Exposing the internal image registry"
+oc patch configs.imageregistry.operator.openshift.io cluster \
+    --type merge -p '{"spec":{"defaultRoute":true}}' > /dev/null
+REGISTRY=$(oc get route default-route -n openshift-image-registry \
+    -o jsonpath='{.spec.host}')
+oc wait --for=condition=Available deployment/image-registry \
+    -n openshift-image-registry --timeout=180s
+TOKEN=$(oc create token builder -n lightspeed-demo --duration=8h)
+podman login -u builder -p "$TOKEN" "$REGISTRY" > /dev/null
+
+echo "-- Building and pushing the container images"
+podman build -t storage-mcp-server:latest "$SCRIPT_DIR/src/storage-mcp"
+podman build -t ticketing-mcp-server:latest "$SCRIPT_DIR/src/ticketing-mcp"
+podman tag storage-mcp-server:latest "$REGISTRY/lightspeed-demo/storage-mcp-server:latest"
+podman tag ticketing-mcp-server:latest "$REGISTRY/lightspeed-demo/ticketing-mcp-server:latest"
+podman push "$REGISTRY/lightspeed-demo/storage-mcp-server:latest"
+podman push "$REGISTRY/lightspeed-demo/ticketing-mcp-server:latest"
+
+echo "-- Deploying the simulated infrastructure"
+oc apply -f "$SCRIPT_DIR/manifests/infrastructure.yaml"
+
+echo "-- Waiting for the deployments to become ready"
+for deployment in san-array-api storage-mcp-server csi-sim incident-api ticketing-mcp-server; do
+    oc wait --for=condition=Available "deployment/$deployment" \
+        -n mcp-servers --timeout=300s
+done
+
+cat <<'EOF'
+
+Setup complete. Created:
+
+  mcp-servers namespace:
+    - san-array-api         management API of the simulated SAN array cab-7
+    - storage-mcp-server    MCP integration server for the array (not yet federated)
+    - csi-sim               the array vendor's CSI driver stand-in
+    - incident-api          stand-in incident management platform
+    - ticketing-mcp-server  MCP integration server for tickets (not yet federated)
+  lightspeed-demo namespace:
+    - the san-gold StorageClass (backed by array cab-7, pool gold-01)
+    - image-puller grants for the mcp-servers and openshift-lightspeed
+      service accounts
+  cluster:
+    - the internal image registry is exposed via its default route
+
+Continue with section 1 of module 16 in the lab guide.
+EOF
