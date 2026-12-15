@@ -97,8 +97,8 @@ spec:
   location: ApplicationMenu
   applicationMenu:
     section: OpenShift Lightspeed Demo
-    name: Incident management
-  text: Incident management
+    name: 🎫 Incident management
+  text: 🎫 Incident management
 EOF
 
 cat <<'EOF'
