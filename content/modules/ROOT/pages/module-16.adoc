@@ -19,6 +19,8 @@ Diagnosing and fixing it takes two runbooks and three toolsets working together:
 * A *storage MCP server*: an integration with the array's management API — pools, capacity, and the array's event log, read _and_ written entirely outside the cluster.
 * A *ticketing MCP server*: an integration with the external incident management platform, so the agent can open a ticket documenting the root cause and the fix.
 
+image::arch-module16.png[Module 16 architecture, align="center", link=self, window=blank]
+
 The storage array, its CSI driver, the incident ticketing platform, and both integration servers are pre-existing components of this lab: one script installs all of them in the next section. What is yours is the work a platform team would do around them: federate the MCP servers through the gateway, author the skills, and drive the run.
 
 [#set-up-the-infrastructure]
