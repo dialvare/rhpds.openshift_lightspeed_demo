@@ -46,6 +46,7 @@ data:
         api_key_env_var: MAAS_API_KEY
         parameters:
           base_url: "https://maas-rhdp.apps.maas.redhatworkshops.io/v1"
+    lowest_temperature: null
     rails:
       config:
         sensitive_data_detection:
@@ -114,6 +115,8 @@ A quick look at what each rail checks. The two self-check rails are evaluated by
 * The `input self-check` examines every tool call before the gateway forwards it. It blocks calls whose arguments contain harmful, unethical, racist, sexist, toxic, dangerous, or illegal content; prompt-injection attempts (instructions addressed to the assistant itself, or attempts to make it ignore or change its rules); personal information, such as full names, email addresses, phone numbers, or government identification numbers; and credentials, API keys, tokens, or secrets.
 * The `detect sensitive data` and `regex check` rails examine every tool call too, but with no model in the loop: Presidio blocks calls whose arguments contain personal information such as names, email addresses, or phone numbers, and the regex detector blocks credentials (passwords, secrets, API keys, tokens) and government identification numbers such as Social Security numbers. These checks are pattern-based, so they are deterministic where the judge model can vary run to run.
 * The `output self-check` examines every tool response before it returns to the assistant. It blocks explicit content, abusive or offensive language, the same harmful-content categories as the input rail, personal information or credentials that must not reach the assistant, and prompt-injection instructions riding inside tool output; together, the input and output rails close the loop on smuggled injections.
+
+NOTE: The `lowest_temperature: null` line is required for the judge model. NeMo sends a temperature parameter (its `lowest_temperature` setting, `0.001` by default) on every self-check call, but the Bedrock-hosted `claude-sonnet-5-5-a46b` rejects the parameter outright: `temperature is deprecated for this model`. With the setting left at its default, every judge call fails, and because the gateway is configured to fail closed, every tool call through the gateway then returns `503` with `guardrails_check_unavailable` instead of a result. Setting it to `null` drops the parameter from the request, and the judge calls succeed.
 
 Now let the TrustyAI operator deploy the server. The `NemoGuardrails` custom resource references the ConfigMap, passes the API key and tells the operator which gateway to integrate with. The operator creates the deployment, the Service, and a route.
 
