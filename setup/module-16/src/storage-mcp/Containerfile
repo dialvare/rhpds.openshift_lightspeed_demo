@@ -1,0 +1,5 @@
+FROM registry.access.redhat.com/ubi9/python-312:latest
+RUN pip install --no-cache-dir "mcp>=1.9,<2.0" requests fastapi uvicorn
+COPY san-array-api.py csi-sim.py server.py /app/
+EXPOSE 8080
+CMD ["python3", "/app/server.py"]

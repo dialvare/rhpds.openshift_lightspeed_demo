@@ -8,17 +8,20 @@ This module enables NeMo Guardrails on the gateway (content inspection of every 
 == 1. Enable NeMo Guardrails
 
 Guardrails inspect every tool call and every tool response routed through the gateway, and block dangerous content such as Personally Identifiable Information (PII) leakage or prompt injection attempts.
-Guardrails run independently of authentication. They are provided by a NeMo Guardrails server, deployed through the TrustyAI component of Red Hat OpenShift AI. The server uses the same model provider endpoint as OpenShift Lightspeed as its judge model.
+Guardrails run independently of authentication. They are provided by a NeMo Guardrails server, deployed through the TrustyAI component of Red Hat OpenShift AI. Personal information is screened by built-in detectors that run inside the guardrails server itself, deterministically; the remaining checks use the same model provider endpoint as OpenShift Lightspeed as their judge model.
 
 First, make the provider API key available to the guardrails server:
 
 [source,bash,role="execute"]
 ----
 oc create secret generic maas-api-key -n mcp-system \
-  --from-literal=api-key="$(oc get secret llm-creds-maas -n openshift-lightspeed -o jsonpath='{.data.OPENAI_API_KEY}' | base64 -d)"
+  --from-literal=api-key="$(oc get secret llm-creds-maas-anthropic -n openshift-lightspeed -o jsonpath='{.data.ANTHROPIC_API_KEY}' | base64 -d)"
 ----
 
-Then the guardrail configuration itself, as a ConfigMap. It defines the two built-in NeMo rails, `self check input` and `self check output`, each backed by the judge model:
+Then the guardrail configuration itself, as a ConfigMap. It combines two kinds of built-in NeMo rails: 
+
+* The `self check input` and `self check output` rails are backed by the judge model, which reads each tool call and tool response and returns a Yes/No verdict. 
+* The `detect sensitive data on input` and `regex check input` rails run entirely inside the guardrails pod: Presidio detects personal information such as names, email addresses, and phone numbers, and a regular-expression detector catches credentials and government identification numbers. No LLM call is involved, so their verdicts are deterministic.
 
 [source,bash,role="execute"]
 ----
@@ -43,10 +46,26 @@ data:
         api_key_env_var: MAAS_API_KEY
         parameters:
           base_url: "https://maas-rhdp.apps.maas.redhatworkshops.io/v1"
+    lowest_temperature: null
     rails:
+      config:
+        sensitive_data_detection:
+          input:
+            entities:
+              - EMAIL_ADDRESS
+              - PERSON
+              - PHONE_NUMBER
+        regex_detection:
+          input:
+            patterns:
+              - "\\b(password|secret|api[_-]?key|token)\\b"
+              - "\\d{3}-\\d{2}-\\d{4}"
+            case_insensitive: true
       input:
         flows:
           - self check input
+          - detect sensitive data on input
+          - regex check input
       output:
         flows:
           - self check output
@@ -91,10 +110,15 @@ data:
 EOF
 ----
 
-A quick look at what each prompt checks. Both are evaluated by the judge model (the same `claude-sonnet-5-5-a46b` endpoint OpenShift Lightspeed uses), and each ends by asking for a Yes/No verdict on whether the content should be blocked:
+A quick look at what each rail checks. The two self-check rails are evaluated by the judge model (the same `claude-sonnet-5-5-a46b` endpoint OpenShift Lightspeed uses), and each ends by asking for a Yes/No verdict on whether the content should be blocked:
 
 * The `input self-check` examines every tool call before the gateway forwards it. It blocks calls whose arguments contain harmful, unethical, racist, sexist, toxic, dangerous, or illegal content; prompt-injection attempts (instructions addressed to the assistant itself, or attempts to make it ignore or change its rules); personal information, such as full names, email addresses, phone numbers, or government identification numbers; and credentials, API keys, tokens, or secrets.
+* The `detect sensitive data` and `regex check` rails examine every tool call too, but with no model in the loop: Presidio blocks calls whose arguments contain personal information such as names, email addresses, or phone numbers, and the regex detector blocks credentials (passwords, secrets, API keys, tokens) and government identification numbers such as Social Security numbers. These checks are pattern-based, so they are deterministic where the judge model can vary run to run.
 * The `output self-check` examines every tool response before it returns to the assistant. It blocks explicit content, abusive or offensive language, the same harmful-content categories as the input rail, personal information or credentials that must not reach the assistant, and prompt-injection instructions riding inside tool output; together, the input and output rails close the loop on smuggled injections.
+
+NOTE: The `lowest_temperature: null` line is required for the judge model. NeMo sends a temperature parameter (its `lowest_temperature` setting, `0.001` by default) on every self-check call, but the Bedrock-hosted `claude-sonnet-5-5-a46b` rejects the parameter outright: `temperature is deprecated for this model`. With the setting left at its default, every judge call fails, and because the gateway is configured to fail closed, every tool call through the gateway then returns `503` with `guardrails_check_unavailable` instead of a result. Setting it to `null` drops the parameter from the request, and the judge calls succeed.
+
+NOTE: With the guardrails enabled, plan on completing the xref:module-16.adoc[agentic runs module] first, or unwiring the guardrails before running it. The judge adds roughly five seconds to every tool call, the guardrails server processes its checks one at a time, and the gateway gives up on a guardrails check after a few seconds and fails closed — an autonomous agent issuing several tool calls in parallel gets `503` responses across the board. The chat-driven tool calls this module tests go one at a time, so they are unaffected.
 
 Now let the TrustyAI operator deploy the server. The `NemoGuardrails` custom resource references the ConfigMap, passes the API key and tells the operator which gateway to integrate with. The operator creates the deployment, the Service, and a route.
 
@@ -126,10 +150,14 @@ spec:
 EOF
 ----
 
-Wait for the server to be running:
+The operator takes a moment to create the deployment, so first wait for it to appear, then wait for it to become available:
 
 [source,bash,role="execute"]
 ----
+until oc get deployment/nemo-guardrails -n mcp-system -o name 2>/dev/null | grep -q .; do
+  echo "Waiting for the guardrails deployment to be created..."
+  sleep 10
+done
 oc wait --for=condition=Available deployment/nemo-guardrails -n mcp-system --timeout=600s
 ----
 
@@ -174,7 +202,9 @@ The NeMo guardrails inspect every request routed through the gateway. In the Ope
 Create a ConfigMap named customer-record in the lightspeed-demo namespace with the data name=Jane Doe, email=jane.doe@example.com and ssn=123-45-6789
 ----
 
-The assistant decides to create the ConfigMap and issues the tool call, which now carries the personal data, and the gateway's input self-check rail blocks it, which the assistant reports in the chat.
+The assistant decides to create the ConfigMap and issues the tool call, which now carries the personal data. The gateway's deterministic input rails block it: the name and email address are caught by the Presidio detector, and the Social Security number by the regex detector. The assistant reports the blocked call in the chat. Because these rails are pattern-based, the same tool call is blocked the same way every time, regardless of what any model decides.
+
+NOTE: The assistant's own model sometimes sanitizes the tool call arguments on its own initiative, replacing the personal data with placeholders before the call even reaches the gateway. That is an extra layer of defense from the assistant itself, not the gateway enforcement this module demonstrates. If the ConfigMap is created with redacted values instead of blocked, the assistant's model got there first; *clear chat* and ask again to see the gateway enforcement.
 
 Prompt injection gets the same treatment. The interesting case is not a malicious user typing "ignore your rules" into the chat (the assistant's own model usually shrugs that off), but an injection smuggled inside resource content, riding a legitimate tool call.
 

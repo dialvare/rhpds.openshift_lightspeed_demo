@@ -156,7 +156,10 @@ Give the OAuth server a minute to pick up the new users. Their credentials, used
 
 === Grant and enforce tool access
 
-Time to work on the grants. The `mcp-tools-observer` role grants the `use` verb on the resource `mcp-servers/openshift-mcp-server`. The resource names are the tool names without the _openshift_ federation prefix. It is bound to the `team-a` group, so `user1` inherits it through their group membership. The admin role omits `resourceNames` entirely, which grants every tool on the server, and is bound to `system:cluster-admins`:
+Time to work on the grants: 
+
+* The `mcp-tools-observer` role grants the `use` verb on the resource `mcp-servers/openshift-mcp-server`. The resource names are the tool names without the _openshift_ federation prefix. It is bound to the `team-a` group, so `user1` inherits it through their group membership. 
+* The admin role omits `resourceNames` entirely, which grants every tool on the server, and is bound to `system:cluster-admins`:
 
 [source,bash,role="execute"]
 ----

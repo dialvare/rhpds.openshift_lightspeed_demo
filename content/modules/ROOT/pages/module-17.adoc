@@ -1,0 +1,276 @@
+= Appendix: Multicluster OpenShift Lightspeed
+
+include::partial$console-access.adoc[]
+
+Everything so far happened on a single cluster: one OpenShift Lightspeed instance, one assistant, agents whose sandbox pods could only reach the cluster they ran on. The multicluster capability extends this to a fleet: a central *hub* cluster runs the multicluster hub operator and coordinates work across any number of *spoke* clusters, routing agentic runs and alerts across the whole fleet through one control plane.
+
+The architecture keeps the spoke footprint minimal. `AgenticRun` custom resources stay on the hub; sandbox pods also run on the hub and reach the spoke clusters over the remote Kubernetes API. For each run the operator creates a short-lived service account on the target spoke, obtains a time-bound token through the TokenRequest API, and hands that identity to the sandbox. Nothing is permanently installed on a spoke: the hub creates the ephemeral identity, the run uses it, and cleanup removes it.
+
+Two custom resources drive the fleet:
+
+* `HubConfig`: cluster-wide configuration of the hub. It selects how spokes are registered — today by referencing a Secret that holds a spoke's kubeconfig (`clusterRegistryMode: secret`).
+* `SpokeCluster`: one cluster-scoped resource per registered spoke. The hub uses it to validate spoke connectivity, provision the spoke-side identity, and monitor spoke health.
+
+This module registers the demo cluster itself as a spoke of its own hub — a self-referencing, single-cluster fleet. That is enough to exercise the complete flow: registration, spoke provisioning, adapter credentialing, and an agentic run that targets a spoke. In a real deployment you would repeat the registration step once per additional spoke cluster.
+
+Unlike the rest of the stack in this lab, the multicluster hub operator is not yet published in the operator catalog, so this module builds it from source.
+
+[#deploy-hub]
+== 1. Deploy the hub operator
+
+Most of this module happens in the *Bastion* tab. Start by installing the build tools (podman is already there if you completed the BYOK module):
+
+[source,bash,role="execute"]
+----
+sudo dnf install -y podman make go git
+----
+
+Then clone the operator source and build a container image for the cluster's `linux/amd64` architecture:
+
+[source,bash,role="execute"]
+----
+git clone https://github.com/openshift/lightspeed-hub.git
+cd lightspeed-hub
+podman build --platform linux/amd64 -t lightspeed-hub-operator:dev .
+----
+
+NOTE: The build compiles the operator under Go's FIPS 140-3 mode and can take several minutes.
+
+Push the image to the cluster's internal registry, the same destination the BYOK module used. If you skipped that module, expose the registry first; otherwise you can go straight to the login:
+
+[source,bash,role="execute"]
+----
+oc patch configs.imageregistry.operator.openshift.io cluster --type merge -p '{"spec":{"defaultRoute":true}}' > /dev/null
+REGISTRY=$(oc get route default-route -n openshift-image-registry -o jsonpath='{.spec.host}')
+oc wait --for=condition=Available deployment/image-registry -n openshift-image-registry --timeout=180s
+----
+
+The internal registry maps namespaces to repositories, and every namespace has a `builder` service account with push permissions there. Request a token for it and log in:
+
+[source,bash,role="execute"]
+----
+TOKEN=$(oc create token builder -n openshift-lightspeed --duration=8h)
+podman login -u builder -p $TOKEN $REGISTRY
+----
+
+Tag and push the image:
+
+[source,bash,role="execute"]
+----
+podman tag lightspeed-hub-operator:dev $REGISTRY/openshift-lightspeed/lightspeed-hub-operator:dev
+podman push $REGISTRY/openshift-lightspeed/lightspeed-hub-operator:dev
+----
+
+Now deploy the operator. The repository's Makefile installs the `HubConfig` and `SpokeCluster` CRDs and applies the manager deployment (pinned to the image you just pushed) into the `openshift-lightspeed` namespace, using `kustomize`:
+
+[source,bash,role="execute"]
+----
+cd ~/lightspeed-hub
+make deploy IMG=$REGISTRY/openshift-lightspeed/lightspeed-hub-operator:dev
+----
+
+NOTE: On the first run, `make deploy` downloads `controller-gen` and `kustomize` into the repository's `bin/` directory, which requires Go module access to the internet.
+
+Wait for the operator to start:
+
+[source,bash,role="execute"]
+----
+oc rollout status deployment/lightspeed-hub-controller-manager -n openshift-lightspeed --timeout=180s
+----
+
+[#register-spoke]
+== 2. Register a spoke cluster
+
+Tell the hub how spokes are going to be registered. Create the `HubConfig` singleton:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: hub.openshift.io/v1alpha1
+kind: HubConfig
+metadata:
+  name: cluster
+spec:
+  clusterRegistryMode: secret
+EOF
+----
+
+Registration in `secret` mode means: for every spoke, an administrator provides a Secret containing that cluster's kubeconfig, and a `SpokeCluster` resource pointing at it. (Auto-discovery of Advanced Cluster Management managed clusters is planned for a future release.)
+
+The kubeconfig needs an identity that can provision and clean up resources on the spoke: namespaces, service accounts, role bindings, and tokens. For the self-registration used here, create a service account with `cluster-admin` on the spoke — which is this cluster:
+
+[source,bash,role="execute"]
+----
+oc create sa spoke-self-admin -n openshift-lightspeed
+oc adm policy add-cluster-role-to-user cluster-admin -z spoke-self-admin -n openshift-lightspeed
+----
+
+Now assemble the kubeconfig. This is the step where a workshop cluster bites: the kubeconfig you were given for this cluster sets `insecure-skip-tls-verify: true` and carries *no* certificate authority at all. The hub validates TLS strictly, so it will reject that kubeconfig — the connection fails with `x509: certificate signed by unknown authority`. The fix is to supply the API server's own serving CA. This cluster's API endpoint presents a certificate signed by a cluster-internal signer (`kube-apiserver-lb-signer`), so first extract that certificate from the endpoint itself:
+
+[source,bash,role="execute"]
+----
+API_HOSTPORT=$(oc whoami --show-server | sed 's|https://||')
+cd /tmp && mkdir -p spoke-ca && cd spoke-ca
+echo | openssl s_client -connect $API_HOSTPORT -showcerts 2>/dev/null \
+  | awk '/BEGIN CERTIFICATE/{n++} /BEGIN CERT/,/END CERT/{print > ("chain-" n ".pem")}'
+openssl verify -CAfile chain-2.pem chain-1.pem
+----
+
+The `verify` command should print `chain-1.pem: OK`, confirming the second certificate in the chain is the CA that signed the server's certificate.
+
+Build the kubeconfig document from the endpoint URL, that CA, and a token for the registration identity, and store it in the Secret the hub will read:
+
+[source,bash,role="execute"]
+----
+API_SERVER=$(oc whoami --show-server)
+CA=$(base64 -w0 chain-2.pem)
+TOKEN=$(oc create token spoke-self-admin -n openshift-lightspeed --duration=168h)
+cat > self-kubeconfig.yaml <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: self
+  cluster:
+    server: $API_SERVER
+    certificate-authority-data: $CA
+users:
+- name: spoke-self-admin
+  user:
+    token: $TOKEN
+contexts:
+- name: self
+  context:
+    cluster: self
+    user: spoke-self-admin
+current-context: self
+EOF
+oc create secret generic spoke-self-kubeconfig \
+  --from-file=kubeconfig=self-kubeconfig.yaml -n openshift-lightspeed
+----
+
+Finally, register the spoke. The `SpokeCluster` resource references the Secret by name:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: hub.openshift.io/v1alpha1
+kind: SpokeCluster
+metadata:
+  name: spoke-self
+spec:
+  apiServer: https://api.<your-cluster-domain>:6443
+  credentialSource:
+    secret:
+      name: spoke-self-kubeconfig
+      namespace: openshift-lightspeed
+EOF
+----
+
+TIP: Set `spec.apiServer` to the same URL `oc whoami --show-server` printed for your cluster.
+
+Registration is idempotent — re-applying the resource converges without side effects.
+
+[#verify-spoke]
+== 3. Verify spoke health
+
+Within a minute of registration, the hub validates connectivity and provisions the spoke side of the relationship. Inspect the status:
+
+[source,bash,role="execute"]
+----
+oc get spokecluster spoke-self -o jsonpath='{.status.conditions}' | python3 -m json.tool
+----
+
+Four conditions are reported, and all four should be `True`:
+
+[cols="1,3"]
+|===
+|Condition |Meaning
+
+|`Connected`
+|The spoke API server is reachable and its certificate verifies.
+
+|`Provisioned`
+|The hub created the spoke-side resources: a managed namespace and the identity the hub uses for spoke operations.
+
+|`AdaptersReady`
+|Per-spoke credentials for the alerts adapter have been provisioned.
+
+|`Ready`
+|The spoke is managed by the hub.
+|===
+
+Look at what the hub built on both sides of the connection. On the hub, a dedicated alerts adapter deployment now polls this spoke:
+
+[source,bash,role="execute"]
+----
+oc get deployment/lightspeed-hub-alerts-adapter -n openshift-lightspeed
+----
+
+And on the spoke, the managed namespace the hub provisions for its own resources:
+
+[source,bash,role="execute"]
+----
+oc get namespace openshift-lightspeed-managed
+----
+
+TIP: A registration that fails (a typo in the kubeconfig, a wrong CA) is *not* retried automatically — the periodic health check only re-examines spokes that already registered successfully. If you fix a broken credential Secret, restart the operator afterwards to force a fresh reconciliation: `oc rollout restart deployment/lightspeed-hub-controller-manager -n openshift-lightspeed`.
+
+[#mc-run]
+== 4. Send an agent to the spoke
+
+The fleet is ready. Now run an agent against it. The `AgenticRun` from the Autonomous Agents module gets exactly one new field for multicluster work: `spec.targetCluster`, naming the spoke every phase of the run will operate on. Create a run that asks the agent to analyze the spoke's managed namespace and deploy a test workload into it:
+
+[source,bash,role="execute"]
+----
+oc apply -f - <<'EOF'
+apiVersion: agentic.openshift.io/v1alpha1
+kind: AgenticRun
+metadata:
+  name: mc-test-deploy
+  namespace: openshift-lightspeed
+spec:
+  targetCluster: spoke-self
+  request: |
+    Analyze the openshift-lightspeed-managed namespace and deploy a test workload.
+
+    1. Analysis: List current workloads in the openshift-lightspeed-managed
+       namespace and confirm there is no Deployment named "hello-test" already
+       running.
+    2. Execution: In the openshift-lightspeed-managed namespace, create a
+       Deployment named "hello-test" running nginx:latest with 1 replica, and
+       a ClusterIP Service named "hello-test" on port 80. Verify the pod
+       reaches Running state.
+  analysis:
+    agent: default
+  execution:
+    agent: default
+EOF
+----
+
+NOTE: `targetCluster` is immutable — once the run is created, its cluster target is fixed.
+
+Behind the scenes the agentic operator now does the cross-cluster dance described in the introduction: it creates an ephemeral service account on the spoke (`ls-anl-<run-UID>`) through the hub's standing credential, requests a time-bound token for it from the spoke's TokenRequest API, writes a sandbox kubeconfig Secret on the hub that points the sandbox at the spoke's API server, and starts the analysis sandbox pod on the hub. The sandbox analyzes the *spoke* — over the network, through the spoke's own API server, with an identity that exists only for this run.
+
+Work the run through its phases the same way as in the Autonomous Agents module: *Home* -> *Search* for `AgenticRun`, open the `mc-test-deploy` run, and click *Approve Analysis* twice. Follow along by clicking *View Analysis logs*.
+
+When analysis finishes, the run pauses at the *Proposed* phase — the same human-in-the-loop gate as before. Review the plan, and click *Execute remediation* twice to approve. The execution sandbox runs with an approved, execution-scoped identity on the spoke and creates the workload. Verification runs automatically once execution completes.
+
+Watch the phase transitions:
+
+[source,bash,role="execute"]
+----
+oc get agenticrun mc-test-deploy -n openshift-lightspeed -w
+----
+
+Once it prints `Completed`, check the spoke. The test workload landed in the managed namespace — through the hub's cross-cluster path, not by the sandbox talking to a local API server:
+
+[source,bash,role="execute"]
+----
+oc get deployment,service hello-test -n openshift-lightspeed-managed
+----
+
+== 5. Wrap-up
+
+This module added the last dimension of scale: the fleet. One hub operator now registers spoke clusters, provisions their identities, monitors their health, and deploys per-spoke alert adapters — and every `AgenticRun` can target any registered spoke by name while its sandbox stays on the hub. The spoke keeps almost no footprint: an ephemeral service account per run, created and cleaned up remotely, with the credentials to match.
+
+On this single cluster you exercised the full path: build and deploy the hub operator from source, register the cluster as its own spoke (certificates and all), and drive an agentic run from analysis to a verified workload on the spoke. In a real fleet the same steps repeat per spoke, and alerts collected from any spoke become fleet agentic runs through the hub's adapters — one control plane for every cluster the assistant can now reach.
