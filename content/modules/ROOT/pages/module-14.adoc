@@ -150,10 +150,14 @@ spec:
 EOF
 ----
 
-Wait for the server to be running:
+The operator takes a moment to create the deployment, so first wait for it to appear, then wait for it to become available:
 
 [source,bash,role="execute"]
 ----
+until oc get deployment/nemo-guardrails -n mcp-system -o name 2>/dev/null | grep -q .; do
+  echo "Waiting for the guardrails deployment to be created..."
+  sleep 10
+done
 oc wait --for=condition=Available deployment/nemo-guardrails -n mcp-system --timeout=600s
 ----
 
