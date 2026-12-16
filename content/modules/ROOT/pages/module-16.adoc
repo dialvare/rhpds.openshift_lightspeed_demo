@@ -2,14 +2,14 @@
 
 include::partial$console-access.adoc[]
 
-OpenShift Lightspeed autonomous agents confront a problem with their default equipment: their cluster access via MCP, and whatever general knowledge the model carries. That works well for common platform problems, but it has two limits. The model knows nothing about _your_ organization's runbooks, and it can only touch your cluster.
+OpenShift Lightspeed autonomous agents by default only uses its cluster access via MCP, and whatever general knowledge the model carries to troubleshoot and resolve problems in the cluster. That works well for common platform problems, but it has two limits: the model knows nothing about _your_ organization's runbooks and it can only touch _your_ cluster.
 
 Both limits can be overcome by adjusting the `AgenticRun` custom resource:
 
 * **Skills**: runbooks, procedures, and domain guidance shipped as OCI images. During the Analysis step, the skill content is mounted into the sandbox and the agent reasons with it.
 * **External MCP servers**: additional tools for systems outside the cluster, exposed through the MCP Gateway, federating every registered MCP server behind it.
 
-The scenario: a virtual machine that should be running but never starts because its disk cannot be provisioned. Everything in the cluster looks healthy: the storage class exists, the provisioner runs, but the failure message names a system the cluster knows nothing about — the storage array on the storage area network (SAN), outside the cluster, which has run out of capacity.
+The scenario: a virtual machine that should be running but never starts because its disk cannot be provisioned. Everything in the cluster looks healthy: the storage class exists, the provisioner runs, but the failure message names a system the cluster knows nothing about: the storage array on the storage area network (SAN), outside the cluster, which has run out of capacity.
 
 Diagnosing and fixing it takes two runbooks and three toolsets working together:
 
@@ -21,7 +21,7 @@ Diagnosing and fixing it takes two runbooks and three toolsets working together:
 
 image::arch-module16.png[Module 16 architecture, align="center", link=self, window=blank]
 
-The storage array, its CSI driver, the incident ticketing platform, and both integration servers are pre-existing components of this lab: one script installs all of them in the next section. What is yours is the work a platform team would do around them: federate the MCP servers through the gateway, author the skills, and drive the run.
+The storage array, its CSI driver, the incident ticketing platform, and both integration servers are pre-existing components of this lab: one script installs all of them in the next section. Then, you will take care of federating the MCP servers through the gateway, authoring the skills, and driving the run.
 
 [#set-up-the-infrastructure]
 == 1. Set up the infrastructure
@@ -30,7 +30,7 @@ In a real environment, all of these systems already exist: the SAN array sits in
 
 [source,bash,role="execute"]
 ----
-git clone https://github.com/rhpds/rhpds.openshift_lightspeed_demo.git
+cd ~ && git clone https://github.com/rhpds/rhpds.openshift_lightspeed_demo.git
 cd rhpds.openshift_lightspeed_demo
 ./setup/module-16/setup.sh
 ----
@@ -275,14 +275,19 @@ spec:
 EOF
 ----
 
-In the web console, open *MCP management* -> *Overview*. Both servers are now listed too. The gateway's combined catalog now includes `storage_` for the array and `tickets_` for the incident platform. One URL, three systems, two of them invisible to the cluster until now.
+In the web console, open *MCP management* -> *Overview*. Both servers are now listed too. 
+
+The gateway's combined catalog, in addition to `openshift_`, now includes `storage_` for the storage array and `tickets_` for the incident platform. One URL, three systems, two of them invisible to the cluster until now.
 
 [#author-the-skill]
 == 4. Author the troubleshooting skills
 
-Skills use the open skill format (a `SKILL.md` with a name, a description, and the knowledge itself) that several agent ecosystems share. For OpenShift Lightspeed autonomous agents, a skill is an OCI image, and the `AgenticRun` references it by image and path.
+Skills use the open skill format (a _SKILL.md_ with a name, a description, and the knowledge itself) that several agent ecosystems share. For OpenShift Lightspeed autonomous agents, a skill is an OCI image, and the `AgenticRun` references it by image and path.
 
-This scenario needs two runbooks, one per boundary. The *vm-troubleshoot* skill owns the cluster side: where to look, in which order, and the common root causes. It ends where the cluster's knowledge ends, with an instruction to escalate. Then, *storage-escalation* picks up from there: the procedure for diagnosing the array through the storage MCP tools, and the rules for fixing it.
+This scenario needs two runbooks, one per boundary. 
+
+* The *vm-troubleshoot* skill owns the cluster side: where to look, in which order, and the common root causes. It ends where the cluster's knowledge ends, with an instruction to escalate. 
+* Then, *storage-escalation* picks up from there: the procedure for diagnosing the array through the storage MCP tools, and the rules for fixing it.
 
 Create both skills. Start with `vm-troubleshoot`:
 
@@ -532,6 +537,6 @@ image::ticketing-dashboard-updated.png[Ticketing dashboard shows one ticket regi
 
 You have combined the three extension points of OpenShift Lightspeed autonomous agents into one workflow:
 
-* **Skills** gave the agent knowledge it did not have — two organization-specific runbooks, mounted into the analysis sandbox from an OCI image you built: one for the cluster side of the problem, one for the escalation beyond it.
-* **MCP servers through the gateway** gave the agent reach it did not have — the cluster (`openshift_`), the SAN array (`storage_`), and the incident platform (`tickets_`), federated behind one URL and governed by everything you build in the gateway appendices. The fix itself lived outside the cluster.
+* **Skills** gave the agent knowledge it did not have. Two organization-specific runbooks, mounted into the analysis sandbox from an OCI image you built: one for the cluster side of the problem, one for the escalation beyond it.
+* **MCP servers through the gateway** gave the agent reach it did not have. The cluster (`openshift_`), the SAN array (`storage_`), and the incident platform (`tickets_`), federated behind one URL.
 * **The `AgenticRun` custom resource** tied it together: two skills, one gateway URL, and an agent that crossed two system boundaries without anyone opening a terminal.
